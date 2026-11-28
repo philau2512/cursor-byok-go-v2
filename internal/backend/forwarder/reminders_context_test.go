@@ -124,12 +124,14 @@ func TestConstantPromptContextsDoNotAccumulate(t *testing.T) {
 		}
 		counts[payload.Source]++
 	}
-	// current_user_request là neo per-turn (nội dung đổi theo request) nên được phép lặp;
-	// mọi nguồn policy/trạng thái khác phải change-gated.
+	// current_user_request mang text hằng số (trỏ bằng tham chiếu, không chép request) nên nó
+	// cũng phải change-gated: một bản duy nhất cho cả phiên. Mọi nguồn policy/trạng thái khác
+	// có trần riêng theo số lần nội dung thật sự đổi.
 	for source, limit := range map[string]int{
 		promptContextSourceModePolicy:         1,
 		promptContextSourceResponseLanguage:   1,
-		promptContextSourceActiveModeContract: 8,
+		promptContextSourceCurrentUserRequest: 1,
+		promptContextSourceActiveModeContract: 1,
 	} {
 		if got := counts[source]; got > limit {
 			t.Fatalf("source %s emitted %d times over 8 turns, want <= %d (counts=%v)", source, got, limit, counts)
@@ -280,10 +282,7 @@ func TestShellStateReminderListsOpenShellsOnly(t *testing.T) {
 // không được xuất hiện lại.
 func TestCurrentUserRequestDoesNotRepeatUserText(t *testing.T) {
 	short := "Refactor cái component này rồi chạy test giúp tôi nhé, nó đang lỗi ở chỗ render lại"
-	if len([]rune(short)) > 220 {
-		t.Fatal("fixture must stay below the old excerpt cap to prove the point")
-	}
-	content := newCurrentUserRequestReminder(short).Message.Content
+	content := newCurrentUserRequestReminder().Message.Content
 	if strings.Contains(content, short) {
 		t.Fatalf("current_user_request still echoes the request:\n%s", content)
 	}
@@ -298,6 +297,18 @@ func TestCurrentUserRequestDoesNotRepeatUserText(t *testing.T) {
 	}
 	if !strings.Contains(content, "resolved and verified") {
 		t.Fatalf("reminder must carry the verify instruction:\n%s", content)
+	}
+	// Text phải bất biến giữa các turn thì gate mới triệt tiêu được bản lặp; nếu ai đó nhét
+	// lại thông tin theo turn vào đây, current_user_request sẽ quay về mô hình k bản/turn.
+	if again := newCurrentUserRequestReminder(); again.Message.Content != content || again.ContentHash == "" {
+		t.Fatalf("reminder text must stay constant across turns to be gated:\n%s", again.Message.Content)
+	}
+	// Block chỉ persist MỘT lần nên câu chữ phải đứng được như lịch sử: bản ở turn 1 model vẫn
+	// đọc lại ở turn 50, khi đó "for this turn" / "the user message above" chỉ vào chỗ sai.
+	for _, stale := range []string{"for this turn", "user message above", "it is not repeated here"} {
+		if strings.Contains(strings.ToLower(content), stale) {
+			t.Fatalf("wording %q rots once the block is replayed as history:\n%s", stale, content)
+		}
 	}
 }
 func TestAgentPromptAssetRequiresVerification(t *testing.T) {

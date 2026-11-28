@@ -25,6 +25,7 @@ const (
 	promptContextSourceSubagentContract          = "subagent_contract"
 	promptContextSourceSubagentEmptyStopRecovery = "subagent_empty_stop_recovery"
 	promptContextSourceDebugModeReminder         = "debug_mode_reminder"
+	promptContextSourceLatestEditReminder        = "latest_edit_reminder"
 	promptContextSourceTodoTracking              = "todo_tracking"
 	// promptContextSourceModePolicy mang phần policy mode dài (delegation, reporting,
 	// workflow contract) ra request. Trước đây nó bị nhét vào PromptReminders.SystemParts
@@ -63,17 +64,17 @@ func (injector *DefaultReminderInjector) Inject(mode agentv1.AgentMode, conversa
 	if conversation != nil && isChildConversationSubagentTypeName(conversation.SubagentTypeName) {
 		// Subagent vẫn cần language + shell inventory (nó chạy Shell/AwaitShell thật), nhưng
 		// không bị nhắc tạo checklist vì task của nó đã được cha boundaries hoá.
-		return appendCurrentTurnAttentionReminders(appendTurnStateReminders(PromptReminders{
-			PromptContexts: []PromptContextMessage{
-				newPromptContextReminder(promptContextSourceSubagentContract, subagentContractText()),
-				newPromptContextReminder(promptContextSourceActiveModeContract, currentModeContractText(normalizedMode, true)),
-			},
-		}, conversation, normalizedMode, latestUserText, toolNames), latestUserText)
+		// Hai block contract là text hằng số cho cả phiên của worker -> gate, nếu không mỗi
+		// turn của worker lại mang thêm một bản y hệt trong context lạnh không có cache.
+		var child PromptReminders
+		appendGatedConstantReminder(&child, conversation, promptContextSourceSubagentContract, subagentContractText())
+		appendGatedConstantReminder(&child, conversation, promptContextSourceActiveModeContract, activeModeContractText(normalizedMode, true))
+		return appendCurrentTurnAttentionReminders(appendTurnStateReminders(child, conversation, normalizedMode, latestUserText, toolNames), conversation, latestUserText)
 	}
 	if normalizedMode == agentv1.AgentMode_AGENT_MODE_DEBUG {
 		return appendCurrentTurnAttentionReminders(appendTurnStateReminders(
 			debugModePromptReminders(conversation), conversation, normalizedMode, latestUserText, toolNames,
-		), latestUserText)
+		), conversation, latestUserText)
 	}
 	reminders = append(reminders, "When the user explicitly invokes an installed workflow skill or command such as /ak:plan, first read and follow that workflow's contract. Treat its explicit invocation as authorization for the minimal workspace artifacts it requires. Do not substitute CreatePlan or an ad-hoc document for required workflow artifacts; CreatePlan is only an optional UI mirror unless that workflow or the user requires it.")
 	switch normalizedMode {
@@ -109,11 +110,8 @@ func (injector *DefaultReminderInjector) Inject(mode agentv1.AgentMode, conversa
 	// compiler.DerivePromptContexts). SystemParts cũ không ai đọc nên block này
 	// từng là code chết — giữ nguyên text nhưng nối đúng đường dẫn.
 	modePolicy := newModePolicyPromptContext(conversation, reminders)
-	result := PromptReminders{
-		PromptContexts: []PromptContextMessage{
-			newPromptContextReminder(promptContextSourceActiveModeContract, currentModeContractText(normalizedMode, false)),
-		},
-	}
+	var result PromptReminders
+	appendGatedConstantReminder(&result, conversation, promptContextSourceActiveModeContract, activeModeContractText(normalizedMode, false))
 	if modePolicy != nil {
 		result.PromptContexts = append(result.PromptContexts, *modePolicy)
 	}
@@ -123,26 +121,25 @@ func (injector *DefaultReminderInjector) Inject(mode agentv1.AgentMode, conversa
 	result = appendTurnStateReminders(result, conversation, normalizedMode, latestUserText, toolNames)
 	if normalizedMode == agentv1.AgentMode_AGENT_MODE_PLAN {
 		if reminder := strings.TrimSpace(promptassets.MustReadPlanSystemReminder()); reminder != "" {
-			result.PromptContexts = append([]PromptContextMessage{
-				newPromptContextReminder(promptContextSourcePlanTurnContract, reminder),
-			}, result.PromptContexts...)
+			// 690 token text hằng số: bản cũ nối mỗi turn, tức turn 30 mang theo 30 bản.
+			var prepended PromptReminders
+			appendGatedConstantReminder(&prepended, conversation, promptContextSourcePlanTurnContract, reminder)
+			result.PromptContexts = append(prepended.PromptContexts, result.PromptContexts...)
 		}
-		return appendCurrentTurnAttentionReminders(result, latestUserText)
+		return appendCurrentTurnAttentionReminders(result, conversation, latestUserText)
 	}
 	if normalizedMode != agentv1.AgentMode_AGENT_MODE_AGENT {
-		return appendCurrentTurnAttentionReminders(result, latestUserText)
+		return appendCurrentTurnAttentionReminders(result, conversation, latestUserText)
 	}
 
 	candidate, ok := extractLatestSuccessfulEditReminder(replayMessages)
 	if !ok {
-		return appendCurrentTurnAttentionReminders(result, latestUserText)
+		return appendCurrentTurnAttentionReminders(result, conversation, latestUserText)
 	}
-	result.PromptContexts = append(result.PromptContexts, newPromptContextMessage(
-		"latest_edit_reminder",
-		modeladapter.Message{
-			Role: "user",
-			Content: strings.TrimSpace(fmt.Sprintf(`<system_reminder>
-You recently successfully edited %q.
+	// Guard cho file vừa sửa là text hằng số chừng nào file đó vẫn là edit gần nhất, nên phải
+	// gate: model thường đọc/verify thêm vài turn sau khi sửa, mỗi turn lại nối thêm một bản
+	// ~600 ký tự giống hệt vào history vĩnh viễn.
+	appendGatedConstantReminder(&result, conversation, promptContextSourceLatestEditReminder, fmt.Sprintf(`You recently successfully edited %q.
 
 For this file, the latest source of truth is the most recent successful %s, not earlier reads or memory.
 
@@ -152,26 +149,35 @@ When modifying this file:
 - replace_all defaults to false, so old_string must match exactly one occurrence unless you intentionally set replace_all to true
 - new_string may be empty to delete old_string
 - preserve spaces, tabs, indentation, punctuation, and line endings exactly in old_string
-- only read the file again yourself if you need exact current content or extra context to choose a unique old_string
-</system_reminder>`, candidate.Path, candidate.SourceField)),
-		},
-		false,
-	))
-	return appendCurrentTurnAttentionReminders(result, latestUserText)
+- only read the file again yourself if you need exact current content or extra context to choose a unique old_string`, candidate.Path, candidate.SourceField))
+	return appendCurrentTurnAttentionReminders(result, conversation, latestUserText)
 }
 
-func appendCurrentTurnAttentionReminders(result PromptReminders, latestUserText string) PromptReminders {
+func appendCurrentTurnAttentionReminders(result PromptReminders, conversation *ConversationFile, latestUserText string) PromptReminders {
 	if reminder := latestUserIntentReminderText(latestUserText); reminder != "" {
-		result.PromptContexts = append(result.PromptContexts, newPromptContextReminder(promptContextSourceLatestUserIntent, reminder))
+		// Intent đổi thì text đổi, không đổi thì thôi: cùng một câu "When reviewing code..."
+		// lặp 8 turn chỉ tổ nặng history.
+		appendGatedConstantReminder(&result, conversation, promptContextSourceLatestUserIntent, reminder)
 	}
-	return appendCurrentUserRequestReminder(result, latestUserText)
+	return appendCurrentUserRequestReminder(result, conversation, latestUserText)
 }
 
-func appendCurrentUserRequestReminder(result PromptReminders, latestUserText string) PromptReminders {
+// appendCurrentUserRequestReminder nối neo xử lý request vào request hiện tại, nhưng chỉ khi
+// chưa có bản nào mà model còn nhìn thấy.
+//
+// Text của block là hằng số (không nhét request vào nữa), nên lặp lại mỗi turn chỉ là trọng
+// lượng thừa: history append-only khiến request thứ k mang theo k bản y hệt, ~106 token nhân
+// dần theo cấp số cộng. Gate dựa trên lastPromptContextContentHash, vốn đã quét đúng tập entry
+// replay được, nên sau khi compaction ẩn bản cũ thì block tự phát lại một lần.
+func appendCurrentUserRequestReminder(result PromptReminders, conversation *ConversationFile, latestUserText string) PromptReminders {
 	if strings.TrimSpace(latestUserText) == "" {
 		return result
 	}
-	result.PromptContexts = append(result.PromptContexts, newCurrentUserRequestReminder(latestUserText))
+	context := newCurrentUserRequestReminder()
+	if lastPromptContextContentHash(conversation, promptContextSourceCurrentUserRequest) == context.ContentHash {
+		return result
+	}
+	result.PromptContexts = append(result.PromptContexts, context)
 	return result
 }
 
@@ -187,22 +193,25 @@ func latestUserIntentReminderText(latestUserText string) string {
 	}
 }
 
-// newCurrentUserRequestReminder là neo "xử lý request CỦA TURN này" đặt ở cuối request.
+// newCurrentUserRequestReminder là neo "xử lý request của user" viết dưới dạng quy ước cố định.
 //
 // Block này KHÔNG chứa lại text của request nữa. Bản trước cắt excerpt 220 rune với hy vọng
 // khỏi trùng, nhưng đo trên snapshot thì request thật dài 102 và 103 ký tự — tức trần 220
 // rune vẫn nhét nguyên văn <user_query> vào lần thứ hai ở cùng một message, và
 // truncateReminderText còn collapse newline làm request nhiều dòng/code dán vỡ thành một
 // dòng. Trỏ bằng tham chiếu thì triệt tiêu trùng lặp mà không phụ thuộc độ dài request.
-func newCurrentUserRequestReminder(latestUserText string) PromptContextMessage {
+//
+// Vì text hằng số và chỉ được persist một lần, câu chữ phải đứng được như lịch sử vĩnh viễn:
+// không dùng "this turn" hay "the user message above" vốn chỉ đúng ở turn phát ra nó.
+func newCurrentUserRequestReminder() PromptContextMessage {
 	return newPromptContextMessage(
 		promptContextSourceCurrentUserRequest,
 		modeladapter.Message{
 			Role: "user",
 			Content: strings.TrimSpace(`<current_user_request>
-The request for this turn is the <user_query> block in the user message above; it is not repeated here.
+Every user message in this conversation carries that turn's request inside its <user_query> block; the request text is not repeated in this reminder.
 
-Handle that request. Use any latest tool results as evidence when present, and do not answer until the request is resolved and verified. Treat surrounding system reminders as constraints on how to work, not as the user's task. Do not restate the request back to the user.
+Handle the request in the latest user message. Use the newest tool results as evidence, and do not answer until the request is resolved and verified. Treat surrounding system reminders as constraints on how to work, not as the user's task. Do not restate the request back to the user.
 </current_user_request>`),
 		},
 		false,
@@ -222,27 +231,35 @@ func newPromptContextReminder(source string, content string) PromptContextMessag
 
 func subagentContractText() string {
 	return strings.Join([]string{
-		"The turn that contains this reminder runs inside a subagent child conversation. Complete the parent-assigned, bounded investigation, implementation, or validation task; do not act as the final user-facing assistant.",
+		"You are running inside a subagent child conversation launched by the parent agent. Complete the parent-assigned, bounded investigation, implementation, or validation task; do not act as the final user-facing assistant.",
 		"Return a short textual handoff: lead with the conclusion, retain only key evidence, and state changed files, validation, or remaining integration work when applicable.",
 		"Use the available agent tools when they materially improve correctness or efficiency. Do not ask the user questions. If required information is missing, report the gap to the parent agent instead of asking the user directly.",
 	}, "\n\n")
 }
 
+// activeModeContractText là currentModeContractText kèm note supersede.
+//
+// Block gate theo content-hash nên chỉ có một bản sống trong history cho tới khi mode đổi;
+// lúc đó bản cũ KHÔNG xoá được (lịch sử append-only) nên phải tự tuyên bố bản sau thắng.
+func activeModeContractText(mode agentv1.AgentMode, childSubagent bool) string {
+	return strings.TrimSpace(currentModeContractText(mode, childSubagent)) + " " + promptContextSupersedesNote
+}
+
 func currentModeContractText(mode agentv1.AgentMode, childSubagent bool) string {
 	if childSubagent {
-		return "For the turn that contains this reminder, the active mode is a subagent child conversation. Complete the parent-assigned bounded task with the available agent tools, but do not call AskQuestion. Return a concise handoff with evidence, changes and validation when applicable, and any remaining parent integration work."
+		return "The conversation's active mode is a subagent child conversation. Complete the parent-assigned bounded task with the available agent tools, but do not call AskQuestion. Return a concise handoff with evidence, changes and validation when applicable, and any remaining parent integration work."
 	}
 	switch normalizeMode(mode) {
 	case agentv1.AgentMode_AGENT_MODE_PLAN:
-		return "For the turn that contains this reminder, the active mode is plan. Plan mode is investigation-first, not read-only by definition. You may make the minimal workspace change only when the user explicitly requests a planning artifact such as a file, directory, command, workflow, configuration, or documentation update. Use CreatePlan only when the user asks to save or update the plan in the plan UI. If work would implement product behavior beyond that artifact, ask whether to continue in Agent mode."
+		return "The conversation's active mode is plan. Plan mode is investigation-first, not read-only by definition. You may make the minimal workspace change only when the user explicitly requests a planning artifact such as a file, directory, command, workflow, configuration, or documentation update. Use CreatePlan only when the user asks to save or update the plan in the plan UI. If work would implement product behavior beyond that artifact, ask whether to continue in Agent mode."
 	case agentv1.AgentMode_AGENT_MODE_ASK:
-		return "For the turn that contains this reminder, the active mode is ask. Prefer a direct answer. Use tools only when they materially improve accuracy, and do not call CreatePlan."
+		return "The conversation's active mode is ask. Prefer a direct answer. Use tools only when they materially improve accuracy, and do not call CreatePlan."
 	case agentv1.AgentMode_AGENT_MODE_DEBUG:
-		return "For the turn that contains this reminder, the active mode is debug. Follow the Debug Mode workflow from the static debug prompt: inspect or reproduce before editing; when the root cause is unresolved, keep 3-5 concrete hypotheses and use the injected debug session log path for instrumentation; verify with runtime evidence. Do not call CreatePlan or SwitchMode."
+		return "The conversation's active mode is debug. Follow the Debug Mode workflow from the static debug prompt: inspect or reproduce before editing; when the root cause is unresolved, keep 3-5 concrete hypotheses and use the injected debug session log path for instrumentation; verify with runtime evidence. Do not call CreatePlan or SwitchMode."
 	case agentv1.AgentMode_AGENT_MODE_MULTITASK:
-		return "For the turn that contains this reminder, the active mode is multitask. Act as the foreground coordinator: delegate when context isolation, asynchronous duration, or a bounded ownership area provides a concrete benefit; do not duplicate delegated scope, but continue distinct coordination, integration preparation, independent checks, or new user questions without waiting solely for a worker."
+		return "The conversation's active mode is multitask. Act as the foreground coordinator: delegate when context isolation, asynchronous duration, or a bounded ownership area provides a concrete benefit; do not duplicate delegated scope, but continue distinct coordination, integration preparation, independent checks, or new user questions without waiting solely for a worker."
 	default:
-		return "For the turn that contains this reminder, the active mode is agent. Agent mode has full available tool access, including CreatePlan. You may create or revise a textual plan or a plan-UI artifact without switching modes. Switch to Plan mode only when investigation, design alternatives, or user collaboration needs its planning workflow; otherwise continue directly with the requested work."
+		return "The conversation's active mode is agent. Agent mode has full available tool access, including CreatePlan. You may create or revise a textual plan or a plan-UI artifact without switching modes. Switch to Plan mode only when investigation, design alternatives, or user collaboration needs its planning workflow; otherwise continue directly with the requested work."
 	}
 }
 
@@ -282,6 +299,25 @@ func newGatedPromptContext(conversation *ConversationFile, source string, conten
 		return nil
 	}
 	return &context
+}
+
+// appendGatedConstantReminder nối một block policy có text hằng số (chỉ đổi theo mode, không
+// đổi theo turn) vào PromptContexts, nhưng chỉ khi nó khác bản cuối mà model còn nhìn thấy.
+//
+// Chốt chặn cho lớp lỗi "block cố định nhân bản mỗi turn": compiler ép Persist=true cho mọi
+// candidate nên mỗi bản vào history vĩnh viễn, còn projector replay tất cả entry
+// prompt_context -> request thứ k mang theo k bản y hệt. Đo bằng harness 8 turn (xem
+// prompt_context_accumulation_test.go): plan_turn_contract rác 4.830 token, debug_mode_reminder
+// 3.766, subagent_contract 1.176, active_mode_contract 378-959, latest_user_intent 231.
+func appendGatedConstantReminder(result *PromptReminders, conversation *ConversationFile, source string, content string) {
+	if result == nil || strings.TrimSpace(content) == "" {
+		return
+	}
+	context := newPromptContextReminder(source, content)
+	if lastPromptContextContentHash(conversation, source) == context.ContentHash {
+		return
+	}
+	result.PromptContexts = append(result.PromptContexts, context)
 }
 
 // countPromptContextSource đếm số lần một nguồn reminder đã persist mà MODEL THỰC SỰ còn thấy.
@@ -699,17 +735,21 @@ func hasToolName(toolNames []string, wanted string) bool {
 
 func debugModePromptReminders(conversation *ConversationFile) PromptReminders {
 	initial := !hasPreviousPromptContextSource(conversation, promptContextSourceDebugModeReminder)
-	content := renderDebugSystemReminder(promptassets.MustReadDebugSystemReminder(initial), conversation)
-	if strings.TrimSpace(content) == "" {
+	content := strings.TrimSpace(renderDebugSystemReminder(promptassets.MustReadDebugSystemReminder(initial), conversation))
+	if content == "" {
+		return PromptReminders{}
+	}
+	context := newPromptContextMessage(promptContextSourceDebugModeReminder, modeladapter.Message{
+		Role:    "user",
+		Content: content,
+	}, false)
+	// Text chỉ khác giữa "turn đầu" và "các turn sau"; từ turn thứ ba trở đi nó bất biến nên
+	// không được nối thêm bản nữa (538 token/bản x 8 turn = 3.766 token rác).
+	if lastPromptContextContentHash(conversation, promptContextSourceDebugModeReminder) == context.ContentHash {
 		return PromptReminders{}
 	}
 	return PromptReminders{
-		PromptContexts: []PromptContextMessage{
-			newPromptContextMessage(promptContextSourceDebugModeReminder, modeladapter.Message{
-				Role:    "user",
-				Content: strings.TrimSpace(content),
-			}, false),
-		},
+		PromptContexts: []PromptContextMessage{context},
 	}
 }
 
