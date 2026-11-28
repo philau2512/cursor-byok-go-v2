@@ -10,7 +10,10 @@ import (
 const (
 	projectedReplayKiB = 1024
 
-	projectedReadReplayLimit       = 24 * projectedReplayKiB
+	// Trần replay Read từng là 24KB, thấp hơn một file nguồn trung bình (file 39.759 ký tự
+	// trong snapshot bị cắt còn bản thử nghiệm) nên model "mù" đúng file đang sửa.
+	// 64KB vẫn nhỏ hơn trần guard của message nên không phá ngân sách context.
+	projectedReadReplayLimit       = 64 * projectedReplayKiB
 	projectedShellReplayLimit      = 10000                   // Cắt tỉa Output Shell trần 10.000 ký tự
 	projectedShellStreamLimit      = 10000                   // 10.000 ký tự cho stdout/stderr
 	projectedShellInterleavedLimit = 10000                   // 10.000 ký tự cho interleaved output
@@ -45,11 +48,10 @@ func limitProjectedToolResultReplayWithOptions(toolName string, content string, 
 		if pruneShellAndLs && (toolName == "Ls" || strings.EqualFold(toolName, "ls") || toolName == "DirectoryList") && len(content) > 2000 {
 			return "[Previous directory listing truncated to save context]"
 		}
-		if (toolName == "Read" || strings.EqualFold(toolName, "read")) && len(content) > 2000 {
-			if strings.Contains(content, "name: ak-") || strings.Contains(content, "/skills/") || strings.Contains(content, "\\skills\\") {
-				return "[Previous skill instructions omitted to save context]"
-			}
-		}
+		// Nhánh "omit skill instructions" từng nằm ở đây và bắn vô điều kiện theo cờ
+		// historical, ghi đè cả quyết định giữ lại theo khoảng cách của
+		// historicalToolResultPruneStub -> hợp đồng skill biến mất giữa chừng task. Quyết
+		// định prune skill giờ chỉ có MỘT chỗ duy nhất: historicalToolResultPruneStub.
 	}
 	if compacted, ok := compactProjectedEditToolResultReplay(toolName, content); ok {
 		content = compacted
