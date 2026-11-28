@@ -3,6 +3,7 @@ import CacheHitRateChart from "@/components/charts/CacheHitRateChart.vue";
 import Switch from "@/components/ui/Switch.vue";
 import Tooltip from "@/components/ui/Tooltip.vue";
 import { appState, saveIncludeCacheWriteInHitRate } from "@/state/appState";
+import { turnOutcomeKnown } from "@/state/homeMetrics";
 import { formatCompactInteger, formatInteger } from "@/utils/numberFormat";
 import { computed, ref } from "vue";
 
@@ -117,6 +118,10 @@ const selectedCacheRateModeLabel = computed(() =>
 );
 
 const validTurnsRate = computed(() => {
+  // payload đời cũ chưa tách valid/invalid: "chưa biết" chứ không phải 0% hợp lệ, nên ẩn tỉ lệ
+  if (!turnOutcomeKnown(props.metrics)) {
+    return null;
+  }
   const turnsTotal = normalizeNumber(props.metrics?.turnsTotal);
   if (turnsTotal <= 0) {
     return null;
