@@ -1,27 +1,7 @@
 {
-  "tools": [
-    "AskQuestion",
-    "CallMcpTool",
-    "Delete",
-    "FetchMcpResource",
-    "Glob",
-    "Grep",
-    "Read",
-    "ReadLints",
-    "Shell",
-    "AwaitShell",
-    "WriteShellStdin",
-    "ForceBackgroundShell",
-    "PatchEdit",
-    "SwitchMode",
-    "Task",
-    "TodoWrite",
-    "WebFetch",
-    "WebSearch",
-    "CreatePlan",
-    "Write",
+  "extends": "agent",
+  "exclude": [
     "GenerateImage",
-    "SaveMemory",
-    "SearchMemory"
+    "SwitchMode"
   ]
 }

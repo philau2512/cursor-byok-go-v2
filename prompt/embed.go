@@ -31,8 +31,8 @@ const (
 var assetFS embed.FS
 
 var (
-	cachedPrompts = make(map[Mode]string)
-	cachedTools   = make(map[Mode][]byte)
+	cachedPrompts                 = make(map[Mode]string)
+	cachedTools                   = make(map[Mode][]byte)
 	cachedDebugInitialReminder    string
 	cachedDebugContinuingReminder string
 	cachedPlanReminder            string
@@ -82,6 +82,78 @@ func (m *modeManifestTool) UnmarshalJSON(data []byte) error {
 
 type modeManifestFile struct {
 	Tools []modeManifestTool `json:"tools"`
+	// Extends kế toàn bộ danh sách tool của mode cha rồi trừ đi Exclude. Nhờ vậy thêm một
+	// tool mới chỉ sửa agent.json một chỗ, các mode khác tự nhận, hết cảnh 127 dòng tên trùng
+	// nhau khắp 7 manifest (và hết drift "manifest quảng bá tool mà gate backend từ chối").
+	Extends string `json:"extends,omitempty"`
+	// Exclude là tên tool, chỉ có nghĩa khi Extends được khai báo.
+	Exclude []string `json:"exclude,omitempty"`
+}
+
+// resolveModeManifestTools trả danh sách tool entry của mode, đã áp extends/exclude.
+// visiting chặn vòng lặp vô hạn nếu ai đó khai báo a extends b, b extends a.
+func resolveModeManifestTools(mode Mode, visiting []string) ([]modeManifestTool, error) {
+	normalized, err := normalizeMode(mode)
+	if err != nil {
+		return nil, err
+	}
+	for _, seen := range visiting {
+		if strings.EqualFold(seen, string(normalized)) {
+			return nil, fmt.Errorf("tool manifest extends cycle: %s", strings.Join(append(visiting, string(normalized)), " -> "))
+		}
+	}
+	manifestPath := fmt.Sprintf("modes/%s.json", normalized)
+	manifestData, err := assetFS.ReadFile(manifestPath)
+	if err != nil {
+		return nil, fmt.Errorf("read tool manifest %q: %w", manifestPath, err)
+	}
+	var manifest modeManifestFile
+	if err := json.Unmarshal(manifestData, &manifest); err != nil {
+		return nil, fmt.Errorf("unmarshal tool manifest %q: %w", manifestPath, err)
+	}
+	if strings.TrimSpace(manifest.Extends) == "" {
+		return manifest.Tools, nil
+	}
+
+	parentMode, err := normalizeMode(Mode(strings.TrimSpace(manifest.Extends)))
+	if err != nil {
+		return nil, fmt.Errorf("tool manifest %q extends unknown mode %q", manifestPath, manifest.Extends)
+	}
+	parentTools, err := resolveModeManifestTools(parentMode, append(visiting, string(normalized)))
+	if err != nil {
+		return nil, err
+	}
+	excluded := make(map[string]struct{}, len(manifest.Exclude))
+	for _, name := range manifest.Exclude {
+		if trimmed := strings.TrimSpace(name); trimmed != "" {
+			excluded[trimmed] = struct{}{}
+		}
+	}
+	resolved := make([]modeManifestTool, 0, len(parentTools)+len(manifest.Tools))
+	keptNames := make(map[string]struct{}, len(parentTools))
+	for _, entry := range parentTools {
+		name := strings.TrimSpace(entry.Name)
+		if name == "" {
+			continue
+		}
+		if _, drop := excluded[name]; drop {
+			continue
+		}
+		keptNames[name] = struct{}{}
+		resolved = append(resolved, entry)
+	}
+	// Manifest con vẫn được phép cộng thêm tool riêng (thường là variant).
+	for _, entry := range manifest.Tools {
+		name := strings.TrimSpace(entry.Name)
+		if name == "" {
+			continue
+		}
+		if _, duplicate := keptNames[name]; duplicate && entry.Variant == "" {
+			continue
+		}
+		resolved = append(resolved, entry)
+	}
+	return resolved, nil
 }
 
 func assembleModeTools(mode Mode) ([]byte, error) {
@@ -108,18 +180,13 @@ func assembleModeTools(mode Mode) ([]byte, error) {
 		variants[strings.TrimSpace(key)] = item
 	}
 
-	manifestPath := fmt.Sprintf("modes/%s.json", mode)
-	manifestData, err := assetFS.ReadFile(manifestPath)
+	manifestTools, err := resolveModeManifestTools(mode, nil)
 	if err != nil {
-		return nil, fmt.Errorf("read tool manifest %q: %w", manifestPath, err)
-	}
-	var manifest modeManifestFile
-	if err := json.Unmarshal(manifestData, &manifest); err != nil {
-		return nil, fmt.Errorf("unmarshal tool manifest %q: %w", manifestPath, err)
+		return nil, err
 	}
 
-	selectedTools := make([]json.RawMessage, 0, len(manifest.Tools))
-	for _, toolEntry := range manifest.Tools {
+	selectedTools := make([]json.RawMessage, 0, len(manifestTools))
+	for _, toolEntry := range manifestTools {
 		name := strings.TrimSpace(toolEntry.Name)
 		if name == "" {
 			continue

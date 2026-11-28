@@ -206,5 +206,3 @@ func TestToolsCatalogSingleSharedFile(t *testing.T) {
 		}
 	}
 }
-
-
