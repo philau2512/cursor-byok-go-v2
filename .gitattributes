@@ -1,0 +1,57 @@
+# Chuẩn hoá line endings để hết vòng lặp vô nghĩa:
+# core.autocrlf=true checkout ra CRLF, trong khi gofmt tính \r là một phần của dòng
+# và báo 42 file ".go cần format" dù nội dung đã chuẩn. Lịch sử repo vốn đã LF
+# (0 blob chứa CR), nên chỉ cần pin thuộc tính này là vấn đề dứt điểm.
+
+* text=auto
+
+# Nguồn, asset và tài liệu: LF trong working tree lẫn index
+*.go      text eol=lf
+*.mod     text eol=lf
+*.sum     text eol=lf
+*.proto   text eol=lf
+*.json    text eol=lf
+*.jsonc   text eol=lf
+*.js      text eol=lf
+*.mjs     text eol=lf
+*.cjs     text eol=lf
+*.ts      text eol=lf
+*.vue     text eol=lf
+*.css     text eol=lf
+*.html    text eol=lf
+*.md      text eol=lf
+*.yml     text eol=lf
+*.yaml    text eol=lf
+*.toml    text eol=lf
+*.sh      text eol=lf
+*.bash    text eol=lf
+*.txt     text eol=lf
+
+# Script Windows: giữ CRLF vì cmd.exe xử lý CRLF an toàn hơn
+*.bat     text eol=crlf
+*.cmd     text eol=crlf
+*.ps1     text eol=crlf
+
+# Binary: không bao giờ được touch
+*.png     binary
+*.jpg     binary
+*.jpeg    binary
+*.gif     binary
+*.ico     binary
+*.webp    binary
+*.pdf     binary
+*.zip     binary
+*.gz      binary
+*.dmg     binary
+*.exe     binary
+*.dll     binary
+*.so      binary
+*.dylib   binary
+*.wasm    binary
+*.ttf     binary
+*.woff    binary
+*.woff2   binary
+
+# Diff hữu ích hơn cho file sinh tự động
+gen/**            linguist-generated=true
+frontend/bindings/** linguist-generated=true
