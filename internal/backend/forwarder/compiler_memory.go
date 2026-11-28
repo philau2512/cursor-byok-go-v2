@@ -112,15 +112,22 @@ func (compiler *DefaultPromptCompiler) buildMemoryOverviewPromptContext(conversa
 	return newPromptContextMessage(promptContextSourceProjectMemories, message, false), true
 }
 
-// lastPromptContextContentHash quét ngược history tìm bản prompt_context gần
-// nhất của source cho trước; "" khi chưa từng persist (hoặc compaction đã
-// cắt sạch các bản cũ — khi đó phát lại là đúng ý nghĩa).
+// lastPromptContextContentHash quét ngược tìm bản prompt_context gần nhất của một source.
+//
+// PHẢI quét tập entry mà projector thực sự replay, không phải conversation.Entries thô:
+// compactedPromptProjectionEntries bỏ mọi entry prompt_context nằm TRƯỚC ranh giới compaction
+// (shouldPreserveAutoCompactionEntry không có nhánh prompt_context), nên block vẫn còn trong
+// store nhưng model không còn nhìn thấy. Nếu gate đọc store thô thì nó tưởng "đã phát rồi" và
+// chặn vĩnh viễn -> toàn bộ policy đã dồn vào mode_policy (kể cả execution contract verify) biến
+// mất sau lần compaction đầu tiên. Quét tập replay làm gate tự lành: block cũ bị ẩn thì phát bản
+// mới, và append-only vẫn giữ nguyên vì không entry nào bị sửa hay xoá.
 func lastPromptContextContentHash(conversation *ConversationFile, source string) string {
 	if conversation == nil {
 		return ""
 	}
-	for index := len(conversation.Entries) - 1; index >= 0; index-- {
-		entry := conversation.Entries[index]
+	entries := replayablePromptProjectionEntries(conversation.Entries)
+	for index := len(entries) - 1; index >= 0; index-- {
+		entry := entries[index]
 		if strings.TrimSpace(entry.Kind) != "prompt_context" {
 			continue
 		}

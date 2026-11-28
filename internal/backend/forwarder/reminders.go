@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"cursor/gen/agentv1"
@@ -25,7 +26,27 @@ const (
 	promptContextSourceSubagentEmptyStopRecovery = "subagent_empty_stop_recovery"
 	promptContextSourceDebugModeReminder         = "debug_mode_reminder"
 	promptContextSourceTodoTracking              = "todo_tracking"
+	// promptContextSourceModePolicy mang phần policy mode dài (delegation, reporting,
+	// workflow contract) ra request. Trước đây nó bị nhét vào PromptReminders.SystemParts
+	// là field không có ai đọc -> toàn bộ policy bị vứt có hệ thống.
+	promptContextSourceModePolicy       = "mode_policy"
+	promptContextSourceResponseLanguage = "response_language"
+	promptContextSourceShellState       = "shell_state"
+	promptContextSourceChecklistStartup = "checklist_startup"
 )
+
+// promptContextSupersedesNote là hậu tố bắt buộc cho mọi reminder đã persist mà nội dung
+// có thể đổi theo thời gian (ngôn ngữ, mode, inventory shell).
+//
+// Lý do: projector replay TOÀN BỘ entry prompt_context mà không dedup theo source, còn
+// filterCurrentTurnPromptContexts chỉ chống lặp trong cùng turn. Vì vậy khi trạng thái đổi,
+// bản cũ KHÔNG bị xoá mà bản mới được nối thêm -> model đọc hai chỉ dẫn trái nhau cùng lúc.
+// Câu này cho model biết bản nào thắng mà không cần xoá gì (xoá là phá prefix cache).
+const promptContextSupersedesNote = "This reminder applies from the turn that contains it onward and supersedes any earlier reminder from the same source in this conversation."
+
+// maxChecklistStartupReminders chặn vòng lặp nhắc vô hạn: nếu model không chịu tạo
+// checklist sau 2 lần được nhắc thì dừng, không spam thêm turn nào nữa.
+const maxChecklistStartupReminders = 2
 
 // NewReminderInjector 创建默认 reminder 注入器。
 func NewReminderInjector() *DefaultReminderInjector {
@@ -34,23 +55,25 @@ func NewReminderInjector() *DefaultReminderInjector {
 
 // Inject 根据 mode、最近用户输入和工具上下文生成本轮附加提醒。
 func (injector *DefaultReminderInjector) Inject(mode agentv1.AgentMode, conversation *ConversationFile, replayMessages []modeladapter.Message, latestUserText string, toolNames []string) PromptReminders {
-	_ = toolNames
 	reminders := make([]string, 0, 6)
 	normalizedMode, err := validateSupportedActiveMode(mode)
 	if err != nil {
 		normalizedMode = agentv1.AgentMode_AGENT_MODE_AGENT
 	}
 	if conversation != nil && isChildConversationSubagentTypeName(conversation.SubagentTypeName) {
-		return appendCurrentTurnAttentionReminders(PromptReminders{
-			SystemParts: reminders,
+		// Subagent vẫn cần language + shell inventory (nó chạy Shell/AwaitShell thật), nhưng
+		// không bị nhắc tạo checklist vì task của nó đã được cha boundaries hoá.
+		return appendCurrentTurnAttentionReminders(appendTurnStateReminders(PromptReminders{
 			PromptContexts: []PromptContextMessage{
 				newPromptContextReminder(promptContextSourceSubagentContract, subagentContractText()),
 				newPromptContextReminder(promptContextSourceActiveModeContract, currentModeContractText(normalizedMode, true)),
 			},
-		}, latestUserText)
+		}, conversation, normalizedMode, latestUserText, toolNames), latestUserText)
 	}
 	if normalizedMode == agentv1.AgentMode_AGENT_MODE_DEBUG {
-		return debugModePromptReminders(conversation)
+		return appendCurrentTurnAttentionReminders(appendTurnStateReminders(
+			debugModePromptReminders(conversation), conversation, normalizedMode, latestUserText, toolNames,
+		), latestUserText)
 	}
 	reminders = append(reminders, "When the user explicitly invokes an installed workflow skill or command such as /ak:plan, first read and follow that workflow's contract. Treat its explicit invocation as authorization for the minimal workspace artifacts it requires. Do not substitute CreatePlan or an ad-hoc document for required workflow artifacts; CreatePlan is only an optional UI mirror unless that workflow or the user requires it.")
 	switch normalizedMode {
@@ -74,19 +97,30 @@ func (injector *DefaultReminderInjector) Inject(mode agentv1.AgentMode, conversa
 	default:
 		reminders = append(reminders, "You are in agent mode with full available tool access. Handle work directly by default. Use a single Task worker when a large investigation, log analysis, diff review, codebase exploration, bounded implementation, validation subtask, or follow-up benefits from context isolation or retained worker context. Use multiple workers only when at least two substantial, independent tracks have a clear parallel benefit; use the minimum count (normally two, at most three unless the user requests broader parallelism), avoid overlapping work, and retain architecture, integration, and final validation ownership. Create or update a plan directly when that improves the task; switch to Plan mode only when its investigation-first workflow is materially useful.")
 		reminders = append(reminders, "When reporting progress or completion, lead with the result, mention only key changes or verification, and avoid long recaps, exhaustive lists, or unsolicited example code.")
+		// Execution contract của agent/multitask nằm ở đây thay vì một prompt_context riêng:
+		// mọi candidate đều bị compiler đặt Persist=true (kể cả TailMessages), nên một block
+		// hằng số phát mỗi turn sẽ nhân bản ~600 ký tự vào history vĩnh viễn. Nhét vào
+		// mode_policy nghĩa là model vẫn đọc được nó ở mọi turn (block đã persist được replay)
+		// mà chỉ tốn chi phí một lần.
+		reminders = append(reminders, "Keep going until the request is completely resolved and verified before you end the turn. Verification is part of the work, not an extra step: after editing code, prove the change took effect with the cheapest sufficient check (ReadLints on the touched paths, the targeted test, or the exact command the user named). Never present an unverified result as done.")
 	}
 
+	// Policy mode được phát qua kênh PromptContexts (kênh duy nhất có reader trong
+	// compiler.DerivePromptContexts). SystemParts cũ không ai đọc nên block này
+	// từng là code chết — giữ nguyên text nhưng nối đúng đường dẫn.
+	modePolicy := newModePolicyPromptContext(conversation, reminders)
 	result := PromptReminders{
-		SystemParts: reminders,
 		PromptContexts: []PromptContextMessage{
 			newPromptContextReminder(promptContextSourceActiveModeContract, currentModeContractText(normalizedMode, false)),
 		},
 	}
-	if normalizedMode == agentv1.AgentMode_AGENT_MODE_AGENT || normalizedMode == agentv1.AgentMode_AGENT_MODE_MULTITASK {
-		if reminder := todoTrackingReminderText(conversation); reminder != "" {
-			result.PromptContexts = append(result.PromptContexts, newPromptContextReminder(promptContextSourceTodoTracking, reminder))
-		}
+	if modePolicy != nil {
+		result.PromptContexts = append(result.PromptContexts, *modePolicy)
 	}
+	// Reminder trạng thái per-turn đi qua helper chung để cả nhánh subagent lẫn debug cũng
+	// nhận được: debug là mode chạy shell nền nhiều nhất mà lại return sớm nên trước đây
+	// không có shell inventory.
+	result = appendTurnStateReminders(result, conversation, normalizedMode, latestUserText, toolNames)
 	if normalizedMode == agentv1.AgentMode_AGENT_MODE_PLAN {
 		if reminder := strings.TrimSpace(promptassets.MustReadPlanSystemReminder()); reminder != "" {
 			result.PromptContexts = append([]PromptContextMessage{
@@ -153,16 +187,23 @@ func latestUserIntentReminderText(latestUserText string) string {
 	}
 }
 
+// newCurrentUserRequestReminder là neo "xử lý request CỦA TURN này" đặt ở cuối request.
+//
+// Block này KHÔNG chứa lại text của request nữa. Bản trước cắt excerpt 220 rune với hy vọng
+// khỏi trùng, nhưng đo trên snapshot thì request thật dài 102 và 103 ký tự — tức trần 220
+// rune vẫn nhét nguyên văn <user_query> vào lần thứ hai ở cùng một message, và
+// truncateReminderText còn collapse newline làm request nhiều dòng/code dán vỡ thành một
+// dòng. Trỏ bằng tham chiếu thì triệt tiêu trùng lặp mà không phụ thuộc độ dài request.
 func newCurrentUserRequestReminder(latestUserText string) PromptContextMessage {
 	return newPromptContextMessage(
 		promptContextSourceCurrentUserRequest,
 		modeladapter.Message{
 			Role: "user",
-			Content: strings.TrimSpace(fmt.Sprintf(`<current_user_request>
-%s
-</current_user_request>
+			Content: strings.TrimSpace(`<current_user_request>
+The request for this turn is the <user_query> block in the user message above; it is not repeated here.
 
-Handle this request. Use any latest tool results as evidence when present, and provide the requested answer once you have enough information. Treat surrounding system reminders as constraints, not as the user's task.`, strings.TrimSpace(latestUserText))),
+Handle that request. Use any latest tool results as evidence when present, and do not answer until the request is resolved and verified. Treat surrounding system reminders as constraints on how to work, not as the user's task. Do not restate the request back to the user.
+</current_user_request>`),
 		},
 		false,
 	)
@@ -203,6 +244,457 @@ func currentModeContractText(mode agentv1.AgentMode, childSubagent bool) string 
 	default:
 		return "For the turn that contains this reminder, the active mode is agent. Agent mode has full available tool access, including CreatePlan. You may create or revise a textual plan or a plan-UI artifact without switching modes. Switch to Plan mode only when investigation, design alternatives, or user collaboration needs its planning workflow; otherwise continue directly with the requested work."
 	}
+}
+
+// appendTurnStateReminders gom các reminder trạng thái phải có ở mọi mode tác vụ. Tách thành
+// helper riêng vì Inject có ba nhánh return sớm (subagent, debug, plan) và trước đây hai nhánh
+// đầu bỏ sót toàn bộ reminder trạng thái.
+func appendTurnStateReminders(result PromptReminders, conversation *ConversationFile, mode agentv1.AgentMode, latestUserText string, toolNames []string) PromptReminders {
+	childSubagent := conversation != nil && isChildConversationSubagentTypeName(conversation.SubagentTypeName)
+	if !childSubagent {
+		switch normalizeMode(mode) {
+		case agentv1.AgentMode_AGENT_MODE_AGENT, agentv1.AgentMode_AGENT_MODE_MULTITASK:
+			if reminder := todoTrackingReminderText(conversation); reminder != "" {
+				result.PromptContexts = append(result.PromptContexts, newPromptContextReminder(promptContextSourceTodoTracking, reminder))
+			} else if startup := newChecklistStartupPromptContext(conversation, latestUserText); startup != nil {
+				result.PromptContexts = append(result.PromptContexts, *startup)
+			}
+		}
+	}
+	if language := responseLanguageReminderText(conversation, latestUserText); language != nil {
+		result.PromptContexts = append(result.PromptContexts, *language)
+	}
+	if shellState := shellStateReminderText(conversation, toolNames); shellState != nil {
+		result.PromptContexts = append(result.PromptContexts, *shellState)
+	}
+	return result
+}
+
+// newGatedPromptContext chỉ phát block khi nội dung đổi so với bản cuối đã persist cùng nguồn.
+// Đây là pattern của project_memories (compiler_memory.go): text không đổi thì bản đã nằm
+// trong history vẫn được model đọc lại qua replay, không cần nối thêm bản thứ hai.
+func newGatedPromptContext(conversation *ConversationFile, source string, content string) *PromptContextMessage {
+	if strings.TrimSpace(content) == "" {
+		return nil
+	}
+	context := newPromptContextReminder(source, content)
+	if lastPromptContextContentHash(conversation, source) == context.ContentHash {
+		return nil
+	}
+	return &context
+}
+
+// countPromptContextSource đếm số lần một nguồn reminder đã persist mà MODEL THỰC SỰ còn thấy.
+// Dùng trần cho reminder cần lặp hữu hạn (checklist startup) và phải đếm trên tập replay giống
+// lastPromptContextContentHash, nếu không trần sẽ tính trên cả những block model không còn thấy.
+func countPromptContextSource(conversation *ConversationFile, source string) int {
+	if conversation == nil {
+		return 0
+	}
+	count := 0
+	for _, entry := range replayablePromptProjectionEntries(conversation.Entries) {
+		if strings.TrimSpace(entry.Kind) != "prompt_context" {
+			continue
+		}
+		var payload promptContextEntryPayload
+		if err := json.Unmarshal(entry.Payload, &payload); err != nil {
+			continue
+		}
+		if strings.TrimSpace(payload.Source) == strings.TrimSpace(source) {
+			count++
+		}
+	}
+	return count
+}
+
+// newModePolicyPromptContext gộp toàn bộ policy mode (workflow contract, delegation
+// policy, reporting policy, execution contract) thành MỘT block prompt_context có reader.
+//
+// Block chỉ được phát lại khi nội dung đổi so với bản cuối đã persist (đổi mode, hoặc
+// hasCurrentPlan lật trạng thái). Lý do: text policy là hằng số theo mode, lặp lại mỗi
+// turn chỉ tổ phình history (~1.5KB/turn) trong khi model vẫn đọc được bản cũ từ
+// history. Append-only vẫn giữ nguyên vì bản đã persist không bao giờ bị sửa hay xoá.
+func newModePolicyPromptContext(conversation *ConversationFile, reminders []string) *PromptContextMessage {
+	lines := filterNonEmpty(reminders)
+	if len(lines) == 0 {
+		return nil
+	}
+	// mode_policy là block đổi nội dung khi đổi mode, nên phải tự nói rõ phạm vi áp dụng:
+	// bản của mode cũ vẫn còn trong history và model sẽ thấy cả hai.
+	body := "<mode_policy>\n" + strings.Join(lines, "\n\n") + "\n\n" + promptContextSupersedesNote + "\n</mode_policy>"
+	return newGatedPromptContext(conversation, promptContextSourceModePolicy, body)
+}
+
+// newChecklistStartupPromptContext bù khoảng trống mà todoTrackingReminderText để lại:
+// reminder đó có gate "đã tồn tại checklist", nên turn đầu tiên của một task nhiều bước
+// model không nhận được spine tiến trình nào và dễ trôi bước.
+//
+// Văn bản mang số thứ tự ("reminder k/N") để mỗi lần nhắc là nội dung mới (hash gate không
+// chặn được nó), đồng thời countPromptContextSource chặn spam: sau N lần mà model vẫn không
+// tạo checklist thì im lặng hẳn. Không thể để lặp vô hạn vì mọi block đều persist.
+func newChecklistStartupPromptContext(conversation *ConversationFile, latestUserText string) *PromptContextMessage {
+	if !requestLooksMultiStep(latestUserText) {
+		return nil
+	}
+	if hasActiveChecklist(conversation) {
+		return nil
+	}
+	emitted := countPromptContextSource(conversation, promptContextSourceChecklistStartup)
+	if emitted >= maxChecklistStartupReminders {
+		return nil
+	}
+	content := fmt.Sprintf("This request has several distinct steps but no checklist is active: call TodoWrite once with merge=false, one verifiable item per step (ids t1, t2, ... naming the file or command each step touches), then tick each as you work. Skip only if the work is genuinely a single step. (checklist reminder %d of %d)", emitted+1, maxChecklistStartupReminders)
+	return newGatedPromptContext(conversation, promptContextSourceChecklistStartup, content)
+}
+
+func hasActiveChecklist(conversation *ConversationFile) bool {
+	if conversation == nil {
+		return false
+	}
+	state, err := projectConversationStructuredState(conversation)
+	if err != nil {
+		return false
+	}
+	for _, item := range state.Todos {
+		switch item.GetStatus() {
+		case agentv1.TodoStatus_TODO_STATUS_COMPLETED, agentv1.TodoStatus_TODO_STATUS_CANCELLED:
+			continue
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+// multiStepRequestMarkers là các chỉ báo tường thuật nhiều bước, có chủ đích hẹp để
+// không đẩy model tạo checklist cho request một bước (đúng tinh thần anti-bloat của
+// prompt agent).
+var multiStepRequestMarkers = []string{
+	"các bước", "từng bước", "nhiều bước", "kế hoạch", "lập kế hoạch", "quy trình",
+	"checklist", "todo", "step by step", "step-by-step", "action plan", "workstream",
+	"the following tasks", "these tasks", "first task", "then verify", "and finally",
+}
+
+// requestLooksMultiStep phát hiện request nhiều bước theo marker hoặc theo dòng liệt kê
+// (đánh số 1./2.) hoặc gạch đầu dòng.
+//
+// Có hai khoá chống dương tính giả, vì một reminder sai sẽ persist vĩnh viễn:
+//   - câu phủ định ("don't make a todo list", "không cần kế hoạch") từng khớp marker thẳng
+//     => model bị nhắc tạo checklist trái ý user; gặp phủ định thì chỉ tin danh sách.
+//   - ngưỡng dòng liệt kê nâng từ 2 lên 3: 1-2 gạch đầu dòng thường chỉ là ý phụ trong một
+//     request một bước.
+func requestLooksMultiStep(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return false
+	}
+	lowered := strings.ToLower(trimmed)
+	listLines := countedListLines(trimmed)
+	for _, cue := range multiStepNegationMarkers {
+		if strings.Contains(lowered, cue) {
+			return listLines >= multiStepListLineThreshold
+		}
+	}
+	for _, marker := range multiStepRequestMarkers {
+		if strings.Contains(lowered, marker) {
+			return true
+		}
+	}
+	return listLines >= multiStepListLineThreshold
+}
+
+const multiStepListLineThreshold = 3
+
+// multiStepNegationMarkers là các tín hiệu user vừa yêu cầu vừa phủ nhận việc lập danh sách.
+var multiStepNegationMarkers = []string{
+	"don't", "do not", "no need", "without", "skip",
+	"không cần", "khỏi", "đừng", "không phải", "chứ đừng",
+}
+
+// countedListLines đếm số dòng bắt đầu bằng "1." / "2)" / "- " / "* " mà không dùng regexp.
+func countedListLines(text string) int {
+	count := 0
+	for _, line := range strings.Split(text, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "- ") || strings.HasPrefix(trimmed, "* ") {
+			count++
+			continue
+		}
+		digits := 0
+		for digits < len(trimmed) && trimmed[digits] >= '0' && trimmed[digits] <= '9' {
+			digits++
+		}
+		if digits > 0 && digits < len(trimmed) && (trimmed[digits] == '.' || trimmed[digits] == ')') {
+			count++
+		}
+	}
+	return count
+}
+
+// responseLanguageReminderText nhắc model trả lời đúng ngôn ngữ của request, bám theo
+// <user_input> như traeIDE làm. Có gate theo hash: ngôn ngữ đổi thì phát bản mới.
+//
+// Bản cũ không bị xoá khỏi history khi phát bản mới, nên câu dẫn phải tự scoped
+// ("from this turn onward") và nói rõ bản nào thắng; nếu không, model đọc hai chỉ dẫn
+// trái nhau cùng lúc.
+func responseLanguageReminderText(conversation *ConversationFile, latestUserText string) *PromptContextMessage {
+	language := detectRequestLanguage(latestUserText)
+	if language == "" {
+		return nil
+	}
+	return newGatedPromptContext(conversation, promptContextSourceResponseLanguage,
+		"From this turn onward, match the language of the user's requests ("+language+") in the final answer, plan text and todo item content, unless the user or a project rule sets another response language. Code, identifiers, commands and file paths stay in their original form. "+promptContextSupersedesNote)
+}
+
+// detectRequestLanguage chỉ gán nhãn khi tín hiệu đủ chắc; mọi trường hợp mơ hồ trả "" để
+// KHÔNG áp ràng buộc nào. Nhãn sai tệ hơn không có nhãn: block sẽ persist và model đọc lại
+// chỉ dẫn ngôn ngữ sai ở mọi turn sau.
+//
+// Tiếng Việt đòi ít nhất một ký tự chỉ có trong tiếng Việt (Latin Extended Additional
+// U+1EA0–U+1EF8, Ă/ă, Đ/đ, Ơ/ơ, Ư/ư). Nguyên âm có dấu ở Latin-1 (à é õ ñ ü ç ...) không đủ,
+// vì chúng thuộc Pháp/Tây Ban Nha/Bồ Đào Nha/Đức: bản cũ coi chúng là "tầng yếu" và gán nhầm
+// "Vietnamese" cho câu tiếng Tây Ban Nha (đã đo bằng probe). Chiều ngược lại, tiếng Việt gõ
+// không dấu sẽ ra "English" — chấp nhận được vì câu không dấu vốn mơ hồ với cả người đọc.
+func detectRequestLanguage(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if len([]rune(trimmed)) < 12 {
+		return ""
+	}
+	strong, latin, accented := 0, 0, 0
+	for _, value := range trimmed {
+		switch {
+		case isVietnameseStrongRune(value):
+			strong++
+		case isAccentedLatinRune(value):
+			accented++
+		case value >= 'a' && value <= 'z', value >= 'A' && value <= 'Z':
+			latin++
+		}
+	}
+	if strong >= 1 {
+		return "Vietnamese"
+	}
+	// Tầng 2: câu tiếng Việt chỉ dùng nguyên âm Latin-1 (vui lòng giúp tôi nhé, không được đâu)
+	// không có ký tự strong nào. Bắt thêm khi có >= 2 nguyên âm có dấu VÀ một từ khóa mà
+	// Pháp/Tây Ban Nha/Bồ Đào Nha không dùng. Đây là cách rẻ để không mất trắng tín hiệu tiếng
+	// Việt, thay vì quay lại đếm nguyên âm (nguyên nhân gán nhầm tiếng Tây Ban Nha).
+	if accented >= 2 && containsVietnameseCue(trimmed) {
+		return "Vietnamese"
+	}
+	if latin >= 12 && accented == 0 {
+		return "English"
+	}
+	return ""
+}
+
+// vietnameseCueWords là các từ mang dấu thanh tiếng Việt mà các ngôn ngữ Latin có dấu khác
+// không tạo ra được. Có chủ đích ngắn: mỗi từ phải sai chính tả rõ ràng nếu xuất hiện trong
+// câu tiếng Pháp/Tây Ban Nha/Bồ Đào Nha.
+var vietnameseCueWords = []string{
+	"không", "và", "nhé", "này", "giúp", "vui lòng", "bạn", "mình", "đâu", "hả", "quá", "rồi",
+}
+
+func containsVietnameseCue(text string) bool {
+	lowered := strings.ToLower(text)
+	for _, cue := range vietnameseCueWords {
+		// Từ ngắn phải khớp nguyên từ để "va"/"la" trong tiếng Tây Ban Nha không dính.
+		if len(cue) <= 3 {
+			if strings.Contains(" "+lowered+" ", " "+cue+" ") {
+				return true
+			}
+			continue
+		}
+		if strings.Contains(lowered, cue) {
+			return true
+		}
+	}
+	return false
+}
+
+func isVietnameseStrongRune(value rune) bool {
+	switch {
+	case value >= 0x1EA0 && value <= 0x1EF8:
+		return true
+	case value == 0x0102 || value == 0x0103: // Ă ă
+		return true
+	case value == 0x0110 || value == 0x0111: // Đ đ
+		return true
+	case value >= 0x01A0 && value <= 0x01B0: // Ơ ơ Ư ư
+		return true
+	default:
+		return false
+	}
+}
+
+// isAccentedLatinRune nhận mọi chữ cái Latin có dấu mà không phải chữ ký riêng của tiếng
+// Việt. Nó KHÔNG dùng để đo tiếng Việt (không đỡ được gì trong việc phân biệt Pháp/Tây Ban
+// Nha/Bồ Đào Nha), mà chỉ dùng để CHẶN nhãn "English": còn sót dấu trong text là chưa đủ căn
+// cứ bắt model trả lời tiếng Anh. Dùng khoảng code thay vì bảng ký tự liệt kê để không hỏng
+// khi gặp ngôn ngữ khác.
+func isAccentedLatinRune(value rune) bool {
+	if value >= 0x00C0 && value <= 0x024F { // Latin-1 Supplement + Latin Extended-A/B
+		return true
+	}
+	if value >= 0x1E00 && value <= 0x1EFF { // Latin Extended Additional (phần còn lại)
+		return true
+	}
+	return false
+}
+
+// shellStateReminderText đưa trạng thái shell vào request, thứ mà cursor-byok hoàn toàn thiếu
+// (traeIDE bắn 530 ký tự terminal state mỗi turn). Chỉ đọc các entry đã đóng
+// (TurnSeq < currentTurnSeq) nên nội dung bất biến trong suốt mọi provider pass của turn hiện
+// tại -> không phá prefix cache.
+//
+// Hai quy tắc sống còn vì block này PERSIST và được replay mãi mãi:
+//  1. Mỗi dòng ghi rõ turn quan sát được, để model hiểu "running" là trạng thái của turn đó
+//     chứ không phải của currently.
+//  2. Khi không còn shell mở nào vẫn PHẢI phát block "none open" (gate hash chỉ cho phát một
+//     lần). Im lặng ở đây nghĩa là inventory cũ nói shell đã tắt vẫn còn sống trong history.
+func shellStateReminderText(conversation *ConversationFile, toolNames []string) *PromptContextMessage {
+	if conversation == nil || !hasToolName(toolNames, "AwaitShell") {
+		return nil
+	}
+	states := collectClosedTurnShellStates(conversation)
+	if len(states) == 0 {
+		return nil
+	}
+	open := make([]string, 0, len(states))
+	for shellID, state := range states {
+		if isBackgroundShellStatusOpen(state.status) {
+			open = append(open, shellID)
+		}
+	}
+	if len(open) == 0 {
+		return newGatedPromptContext(conversation, promptContextSourceShellState,
+			"Shell inventory as of the last completed turn: none are open. Any shell listed by an earlier reminder in this conversation has since exited or gone stale, so do not AwaitShell an id from that list or assume a command is still running. "+promptContextSupersedesNote)
+	}
+	sort.Strings(open)
+	lines := make([]string, 0, len(open))
+	for _, shellID := range open {
+		state := states[shellID]
+		command := state.command
+		if len([]rune(command)) > 80 {
+			command = strings.TrimSpace(string([]rune(command)[:80])) + "…"
+		}
+		if command != "" {
+			lines = append(lines, fmt.Sprintf("- shell_id=%s status=%s observed at turn %d command=%q", shellID, state.status, state.turnSeq, command))
+			continue
+		}
+		lines = append(lines, fmt.Sprintf("- shell_id=%s status=%s observed at turn %d", shellID, state.status, state.turnSeq))
+	}
+	if len(lines) > shellStateReminderMaxLines {
+		lines = append(lines[:shellStateReminderMaxLines], fmt.Sprintf("- (%d more shells not listed)", len(open)-shellStateReminderMaxLines))
+	}
+	content := "Shell inventory as of the last completed turn (each line is the state seen at that turn and may have changed since):\n" +
+		strings.Join(lines, "\n") +
+		"\nRead a listed shell's output with AwaitShell(shell_id=...) instead of re-running the same command, and stop or reuse it deliberately rather than leaving duplicates running. " +
+		promptContextSupersedesNote
+	return newGatedPromptContext(conversation, promptContextSourceShellState, content)
+}
+
+const shellStateReminderMaxLines = 6
+
+type shellStateRecord struct {
+	status  string
+	command string
+	turnSeq int64
+}
+
+// collectClosedTurnShellStates quét history đã đóng, lấy status shell cuối cùng theo
+// shell_id. Chỉ dùng entry kind tool_result vì payload của nó mang cả arguments lẫn
+// result_text -> một vòng lặp duy nhất, không cần nối tool_call.
+func collectClosedTurnShellStates(conversation *ConversationFile) map[string]shellStateRecord {
+	currentTurnSeq := conversation.NextTurnSeq - 1
+	if currentTurnSeq <= 0 {
+		return nil
+	}
+	states := make(map[string]shellStateRecord)
+	for _, entry := range conversation.Entries {
+		if entry.TurnSeq <= 0 || entry.TurnSeq >= currentTurnSeq {
+			continue
+		}
+		if strings.TrimSpace(entry.Kind) != "tool_result" {
+			continue
+		}
+		var payload toolResultEntryPayload
+		if err := json.Unmarshal(entry.Payload, &payload); err != nil {
+			continue
+		}
+		if !isShellStateToolName(payload.ToolName) {
+			continue
+		}
+		shellID, status := extractShellStatusPayload(payload.ResultText)
+		if shellID == "" {
+			continue
+		}
+		// Ghi nhận cả trạng thái đóng (completed/rejected/...) để shell đã kết thúc ở
+		// entry sau không bị nhắc nhầm là còn chạy; bộ lọc open nằm ở chỗ dùng map.
+		states[shellID] = shellStateRecord{
+			status:  status,
+			command: extractShellCommandFromArgs(payload.Arguments),
+			turnSeq: entry.TurnSeq,
+		}
+	}
+	if len(states) == 0 {
+		return nil
+	}
+	return states
+}
+
+func isShellStateToolName(toolName string) bool {
+	switch strings.TrimSpace(toolName) {
+	case "Shell", "AwaitShell", "ForceBackgroundShell", "WriteShellStdin":
+		return true
+	default:
+		return false
+	}
+}
+
+// isBackgroundShellStatusOpen báo shell còn sống (đối nghịch với isBackgroundShellTerminalStatus;
+// "unknown" không được coi là mở để không nhắc model chờ một shell không tồn tại).
+func isBackgroundShellStatusOpen(status string) bool {
+	switch strings.TrimSpace(status) {
+	case backgroundShellStatusRunning, backgroundShellStatusBackgrounded:
+		return true
+	default:
+		return false
+	}
+}
+
+// extractShellStatusPayload đọc shell_id + status từ JSON result của shell tool; bỏ qua
+// payload không phải object.
+func extractShellStatusPayload(resultText string) (string, string) {
+	trimmed := strings.TrimSpace(resultText)
+	if trimmed == "" || !strings.HasPrefix(trimmed, "{") {
+		return "", ""
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &payload); err != nil {
+		return "", ""
+	}
+	shellID := firstNonEmpty(jsonTextValue(payload, "shell_id"), jsonTextValue(payload, "shellId"), jsonTextValue(payload, "id"))
+	status := firstNonEmpty(jsonTextValue(payload, "status"), jsonTextValue(payload, "shell_status"))
+	return shellID, status
+}
+
+func jsonTextValue(payload map[string]any, key string) string {
+	if value, ok := payload[key].(string); ok {
+		return strings.TrimSpace(value)
+	}
+	return ""
+}
+
+func hasToolName(toolNames []string, wanted string) bool {
+	for _, toolName := range toolNames {
+		if strings.EqualFold(strings.TrimSpace(toolName), strings.TrimSpace(wanted)) {
+			return true
+		}
+	}
+	return false
 }
 
 func debugModePromptReminders(conversation *ConversationFile) PromptReminders {
