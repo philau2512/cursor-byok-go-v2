@@ -828,6 +828,39 @@ func TestBuildRequestContextReplayMessagesDeduplicated(t *testing.T) {
 	}
 }
 
+// TestBuildRequestContextPutsTaskDataBeforeCapabilityCatalog khoá thứ tự block: catalog năng
+// lực (skills/subagents/mcp) phải nằm SAU dữ liệu nhiệm vụ của turn, không chặn giữa rules và
+// file đang làm việc.
+func TestBuildRequestContextPutsTaskDataBeforeCapabilityCatalog(t *testing.T) {
+	requestContext := &agentv1.RequestContext{
+		Env: &agentv1.RequestContextEnv{OsVersion: "win32", Shell: "bash", WorkspacePaths: []string{`d:\proj`}},
+		Rules: []*agentv1.CursorRule{
+			{FullPath: `d:\proj\.cursor\rules\style.mdc`, Content: "Comments in Vietnamese."},
+		},
+		AgentSkills: []*agentv1.AgentSkill{
+			{Description: "Protect prefix cache when editing replay.", FullPath: `d:\proj\.agents\skills\prefix-cache-stability\SKILL.md`},
+		},
+		FileContents: map[string]string{`d:\proj\src\Row.tsx`: "export const row = 1;\n"},
+	}
+
+	messages := BuildRequestContextReplayMessages(requestContext)
+	if len(messages) != 1 {
+		t.Fatalf("expected 1 request-context message, got %d", len(messages))
+	}
+	content := messages[0].Content
+	for _, required := range []string{"<rules>", "<current_file_contents>", "<agent_skills>"} {
+		if !strings.Contains(content, required) {
+			t.Fatalf("missing block %s:\n%s", required, content)
+		}
+	}
+	rulesAt := strings.Index(content, "<rules>")
+	taskAt := strings.Index(content, "<current_file_contents>")
+	catalogAt := strings.Index(content, "<agent_skills>")
+	if !(rulesAt < taskAt && taskAt < catalogAt) {
+		t.Fatalf("expected rules -> task data -> catalog, got rules=%d task=%d catalog=%d", rulesAt, taskAt, catalogAt)
+	}
+}
+
 func TestSummarizeMCPToolDescriptionPreservesUTF8(t *testing.T) {
 	desc := strings.Repeat("Tiếng Việt có dấu — ", 15)
 	got := summarizeMCPToolDescription(desc, 40)

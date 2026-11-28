@@ -341,19 +341,27 @@ func buildMessagesFromRequestContextDeduplicated(requestContext *agentv1.Request
 	hydrateLocalMCPDescriptors(requestContext)
 
 	staticSections := buildRequestContextStaticSections(requestContext)
+	coreSections, catalogSections := partitionRequestContextStaticSections(staticSections)
 	staticContent := strings.TrimSpace(strings.Join(staticSections, "\n\n"))
 	realtimeSections := buildRequestContextRealtimeSections(requestContext)
 
+	// Thứ tự block: danh tính + rules -> dữ liệu nhiệm vụ của turn -> catalog năng lực.
+	// Trước đây catalog (<agent_skills> ~26K, <subagents> ~10K, <mcp_file_system> ~12K) nằm
+	// TRƯỚC <current_file_contents>, chèn ~50K "material tham chiếu" giữa ràng buộc và dữ liệu
+	// thật, làm loãng attention đúng chỗ model cần nhìn code. Dedup key vẫn tính trên TOÀN BỘ
+	// block static để hành vi "turn sau chỉ phát realtime" giữ nguyên -> prefix cache không đổi.
 	sections := make([]string, 0, len(staticSections)+len(realtimeSections))
-	if staticContent != "" {
-		if lastEmittedStatic == nil || *lastEmittedStatic != staticContent {
-			sections = append(sections, staticSections...)
-			if lastEmittedStatic != nil {
-				*lastEmittedStatic = staticContent
-			}
-		}
+	emitStatic := staticContent != "" && (lastEmittedStatic == nil || *lastEmittedStatic != staticContent)
+	if emitStatic {
+		sections = append(sections, coreSections...)
 	}
 	sections = append(sections, realtimeSections...)
+	if emitStatic {
+		sections = append(sections, catalogSections...)
+		if lastEmittedStatic != nil {
+			*lastEmittedStatic = staticContent
+		}
+	}
 	if len(sections) == 0 {
 		return nil
 	}
@@ -361,6 +369,43 @@ func buildMessagesFromRequestContextDeduplicated(requestContext *agentv1.Request
 		Role:    "user",
 		Content: strings.Join(sections, "\n\n"),
 	}}
+}
+
+// requestContextCapabilitySectionTags là các block tra cứu theo yêu cầu (catalog), không phải
+// ràng buộc hay dữ liệu nhiệm vụ -> được đẩy xuống cuối message.
+var requestContextCapabilitySectionTags = []string{
+	"<agent_skills>",
+	"<subagents>",
+	"<mcp_file_system>",
+	"<mcp_meta_tools>",
+}
+
+// partitionRequestContextStaticSections tách block static thành "danh tính/ràng buộc" và
+// "catalog năng lực" dựa trên tag mở đầu của từng section.
+func partitionRequestContextStaticSections(sections []string) ([]string, []string) {
+	core := make([]string, 0, len(sections))
+	catalog := make([]string, 0, 4)
+	for _, section := range sections {
+		trimmed := strings.TrimSpace(section)
+		if trimmed == "" {
+			continue
+		}
+		if isCapabilityCatalogSection(trimmed) {
+			catalog = append(catalog, section)
+			continue
+		}
+		core = append(core, section)
+	}
+	return core, catalog
+}
+
+func isCapabilityCatalogSection(section string) bool {
+	for _, tag := range requestContextCapabilitySectionTags {
+		if strings.HasPrefix(section, tag) {
+			return true
+		}
+	}
+	return false
 }
 
 func buildRequestContextStaticSections(requestContext *agentv1.RequestContext) []string {
@@ -1144,6 +1189,11 @@ func mapPromptMode(mode agentv1.AgentMode) (promptassets.Mode, error) {
 
 // sanitizePromptAsset 去除资产文件中的文档性标题，只保留真实 prompt 文本。
 func sanitizePromptAsset(text string, modelName string) string {
+	// Normal hoá CRLF -> LF trước khi filter: asset prompt đang lưu ở CRLF nên \r lọt nguyên
+	// vào system prompt (đo được 105 ký tự \r trong snapshot). Byte thừa = cache key khác đi
+	// một cách im lặng, và model cũng không cần chúng.
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
 	lines := strings.Split(text, "\n")
 	filtered := make([]string, 0, len(lines))
 	for _, line := range lines {
