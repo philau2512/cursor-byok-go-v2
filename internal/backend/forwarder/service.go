@@ -3056,13 +3056,7 @@ func buildRunEntries(intent InboundIntent, effectiveMode agentv1.AgentMode, turn
 			Kind:      "user_message",
 			Payload:   payload,
 		})
-		if commandMessage, ok := promptengine.BuildSelectedCursorCommandsReplayMessage(normalized); ok {
-			entries = append(entries, newPromptContextEntry(turnSeq, intent.RequestID, newPromptContextMessage(
-				promptContextSourceSelectedCursorCommands,
-				modeladapter.Message{Role: commandMessage.Role, Content: commandMessage.Content},
-				true,
-			)))
-		}
+		entries = appendCursorCommandsEntry(historyEntries, entries, normalized, turnSeq, intent.RequestID)
 	}
 	if intent.UserMessage != nil {
 		normalized := normalizeUserMessageForStorage(intent.UserMessage)
@@ -3077,13 +3071,7 @@ func buildRunEntries(intent InboundIntent, effectiveMode agentv1.AgentMode, turn
 			Kind:      "user_message",
 			Payload:   payload,
 		})
-		if commandMessage, ok := promptengine.BuildSelectedCursorCommandsReplayMessage(normalized); ok {
-			entries = append(entries, newPromptContextEntry(turnSeq, intent.RequestID, newPromptContextMessage(
-				promptContextSourceSelectedCursorCommands,
-				modeladapter.Message{Role: commandMessage.Role, Content: commandMessage.Content},
-				true,
-			)))
-		}
+		entries = appendCursorCommandsEntry(historyEntries, entries, normalized, turnSeq, intent.RequestID)
 	}
 	modeEntry, err := newModeMetadataEntry(turnSeq, intent.RequestID, effectiveMode, intent.HasExplicitMode, intent.ModeSource)
 	if err != nil {

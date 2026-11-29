@@ -162,3 +162,129 @@ func derivedSourceNames(contexts []PromptContextMessage) []string {
 	}
 	return names
 }
+
+// cursorCommandsFixture dựng UserMessage mang một slash command với thân dài như thực tế.
+// Block <cursor_commands> đo trong history thật (~12 KB) chính là nguyên văn file lệnh.
+func cursorCommandsFixture(name, body string) *agentv1.UserMessage {
+	return &agentv1.UserMessage{
+		Text: "chạy lệnh " + name,
+		SelectedContext: &agentv1.SelectedContext{
+			CursorCommands: []*agentv1.SelectedCursorCommand{{Name: name, Content: body}},
+		},
+	}
+}
+
+func cursorCommandsBlocks(entries []HistoryEntry) []string {
+	blocks := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if strings.TrimSpace(entry.Kind) != "prompt_context" {
+			continue
+		}
+		var payload promptContextEntryPayload
+		if err := json.Unmarshal(entry.Payload, &payload); err != nil {
+			continue
+		}
+		if strings.TrimSpace(payload.Source) != promptContextSourceSelectedCursorCommands {
+			continue
+		}
+		blocks = append(blocks, payload.Content)
+	}
+	return blocks
+}
+
+// TestCursorCommandsEntryPersistsOncePerContentChange chặn đúng class lỗi mà gate ở reminders.go
+// đã phủ nhưng producer này đi đường vòng: Cursor gửi lại lệnh đã chọn ở mọi turn của run, nên
+// buildRunEntries ghi vô điều kiện thì session d521db7b mang 12 block giống hệt nhau (~36.000 token).
+func TestCursorCommandsEntryPersistsOncePerContentChange(t *testing.T) {
+	body := strings.Repeat("## Buoc — kiem tra tung ham va giu nguyen hanh vi. ", 180)
+	message := cursorCommandsFixture("debug", body)
+
+	var history []HistoryEntry
+	for turn := int64(1); turn <= 12; turn++ {
+		pending := []HistoryEntry{{
+			TurnSeq: turn,
+			Role:    "user",
+			Kind:    "user_message",
+			Payload: []byte(`{"text":"chạy lệnh debug"}`),
+		}}
+		pending = appendCursorCommandsEntry(history, pending, message, turn, "req")
+		history = append(history, pending...)
+	}
+
+	blocks := cursorCommandsBlocks(history)
+	if len(blocks) != 1 {
+		t.Fatalf("12 turn cùng một lệnh phải cho đúng 1 block, nhận %d", len(blocks))
+	}
+	// Nội dung không được rút gọn: BuildUserMessageReplayMessage cố ý không render cursor_commands,
+	// nên block persist này là bản duy nhất model nhìn thấy.
+	// So ban da trim vi buildSelectedCursorCommandsPromptSection Goi TrimSpace tren than lenh.
+	if !strings.Contains(blocks[0], strings.TrimSpace(body)) {
+		t.Fatal("block bị mất thân lệnh — model sẽ không còn thấy chỉ dẫn của command")
+	}
+	if !strings.Contains(blocks[0], `<cursor_command name="debug">`) {
+		t.Fatalf("block thiếu tên lệnh: %.120s", blocks[0])
+	}
+}
+
+// TestCursorCommandsEntryReEmitsWhenBodyChanges chứng minh gate khoá theo hash nội dung, không
+// phải theo tên lệnh: cùng tên mà thân khác (người dùng sửa file lệnh giữa chừng) phải lên model.
+func TestCursorCommandsEntryReEmitsWhenBodyChanges(t *testing.T) {
+	var history []HistoryEntry
+	turns := []struct {
+		turn int64
+		body string
+	}{
+		{1, "than cu: bi step one"},
+		{2, "than cu: bi step one"},
+		{3, "than moi: them buoc kiem tra regression"},
+		{4, "than moi: them buoc kiem tra regression"},
+	}
+	for _, item := range turns {
+		pending := []HistoryEntry{{TurnSeq: item.turn, Role: "user", Kind: "user_message", Payload: []byte(`{}`)}}
+		pending = appendCursorCommandsEntry(history, pending, cursorCommandsFixture("refactor", item.body), item.turn, "req")
+		history = append(history, pending...)
+	}
+	if blocks := cursorCommandsBlocks(history); len(blocks) != 2 {
+		t.Fatalf("2 nội dung khác nhau phải cho 2 block, nhận %d", len(blocks))
+	}
+}
+
+// TestCursorCommandsEntryReEmitsAfterCompaction gate đọc từ tập replay-được, nên khi compaction
+// náu block cũ, lệnh phải được phát lại — nếu không, hội thoại dài mất chỉ dẫn vĩnh viễn.
+func TestCursorCommandsEntryReEmitsAfterCompaction(t *testing.T) {
+	message := cursorCommandsFixture("debug", "than lenh khong doi")
+	var history []HistoryEntry
+	for turn := int64(1); turn <= 2; turn++ {
+		pending := []HistoryEntry{{TurnSeq: turn, Role: "user", Kind: "user_message", Payload: []byte(`{}`)}}
+		pending = appendCursorCommandsEntry(history, pending, message, turn, "req")
+		history = append(history, pending...)
+	}
+	if blocks := cursorCommandsBlocks(history); len(blocks) != 1 {
+		t.Fatalf("truoc compaction phai co 1 block, nhận %d", len(blocks))
+	}
+
+	history = append(history, HistoryEntry{
+		TurnSeq: 3,
+		Role:    "system",
+		Kind:    "compaction_summary",
+		Payload: []byte(`{}`),
+	})
+	pending := []HistoryEntry{{TurnSeq: 4, Role: "user", Kind: "user_message", Payload: []byte(`{}`)}}
+	pending = appendCursorCommandsEntry(history, pending, message, 4, "req")
+	history = append(history, pending...)
+
+	if blocks := cursorCommandsBlocks(history); len(blocks) != 2 {
+		t.Fatalf("sau compaction block cu khong con replay-được, phải phát lại (tổng 2), nhận %d", len(blocks))
+	}
+}
+
+func TestCursorCommandsEntryIgnoredWithoutCommands(t *testing.T) {
+	pending := []HistoryEntry{{TurnSeq: 1, Role: "user", Kind: "user_message", Payload: []byte(`{}`)}}
+	got := appendCursorCommandsEntry(nil, pending, &agentv1.UserMessage{Text: "khong co lenh"}, 1, "req")
+	if len(got) != 1 {
+		t.Fatalf("khong có cursor command thì không được thêm block, nhận %d entry", len(got))
+	}
+	if got := appendCursorCommandsEntry(nil, pending, nil, 1, "req"); len(got) != 1 {
+		t.Fatalf("userMessage nil không được thêm block, nhận %d entry", len(got))
+	}
+}

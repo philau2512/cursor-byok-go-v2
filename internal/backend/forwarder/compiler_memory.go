@@ -125,9 +125,16 @@ func lastPromptContextContentHash(conversation *ConversationFile, source string)
 	if conversation == nil {
 		return ""
 	}
-	entries := replayablePromptProjectionEntries(conversation.Entries)
-	for index := len(entries) - 1; index >= 0; index-- {
-		entry := entries[index]
+	return lastPromptContextContentHashForEntries(conversation.Entries, source)
+}
+
+// lastPromptContextContentHashForEntries là bản dành cho đường ghi entry: buildRunEntries chỉ
+// nắm []HistoryEntry chứ chưa có ConversationFile. Quát ngược qua tập replay-được (đã trừ
+// compacted + canceled) nên block bị compaction náu sẽ tự được phát lại.
+func lastPromptContextContentHashForEntries(entries []HistoryEntry, source string) string {
+	replayable := replayablePromptProjectionEntries(entries)
+	for index := len(replayable) - 1; index >= 0; index-- {
+		entry := replayable[index]
 		if strings.TrimSpace(entry.Kind) != "prompt_context" {
 			continue
 		}
