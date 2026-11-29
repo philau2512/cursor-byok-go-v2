@@ -24,6 +24,7 @@ import {
   normalizeReasoningEffort,
   SUPPORTED_REASONING_EFFORTS,
 } from "@/state/modelAdapterReasoning";
+import { normalizeHomeMetrics } from "@/state/homeMetrics";
 
 const APP_STATE_STORAGE_KEY = "cursor-client:runtime-state:v2";
 const GENERIC_SERVICE_ERROR = "服务错误";
@@ -504,6 +505,7 @@ function delay(ms) {
 
 function createEmptyHomeMetrics() {
   return {
+    providerCallsTotal: 0,
     turnsTotal: 0,
     validTurnsTotal: 0,
     invalidTurnsTotal: 0,
@@ -548,28 +550,6 @@ function normalizeConfig(source) {
       includeCacheWriteInHitRate: asBoolean(homeMetrics.includeCacheWriteInHitRate),
     },
     lastAgentModelHash: asString(raw.lastAgentModelHash),
-  };
-}
-
-function asNullableRate(value) {
-  if (typeof value === "number" && Number.isFinite(value)) {
-    return value;
-  }
-  return null;
-}
-
-function normalizeHomeMetrics(source) {
-  const raw = source && typeof source === "object" ? source : {};
-  const providerCallsTotal = asPositiveInteger(raw.providerCallsTotal ?? raw.turnsTotal);
-  return {
-    turnsTotal: providerCallsTotal,
-    validTurnsTotal: providerCallsTotal,
-    invalidTurnsTotal: 0,
-    requestTokensTotal: asPositiveInteger(raw.requestTokensTotal),
-    promptTokensTotal: asPositiveInteger(raw.promptTokensTotal),
-    cacheReadTokens: asPositiveInteger(raw.cacheReadTokens),
-    cacheWriteTokens: asPositiveInteger(raw.cacheWriteTokens),
-    cacheHitRate: asNullableRate(raw.cacheHitRate),
   };
 }
 

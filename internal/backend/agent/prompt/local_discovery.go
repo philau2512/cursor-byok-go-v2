@@ -600,6 +600,12 @@ type discoveredAgentRule struct {
 	relPath  string
 	depth    int
 	content  string
+	// scopes là các glob/thư mục rule tự khai báo. Rỗng nghĩa là rule toàn workspace.
+	// Đây đúng field protocol CursorRule.ScopedTo, trước đây ta parse frontmatter rồi vứt
+	// nên metadata này mất và mọi rule bị attach nguyên văn dù nó chỉ dành cho một thư mục.
+	scopes []string
+	// required tương ứng CursorRule.IsRequired: rule luôn áp dụng thì phải inline nguyên văn.
+	required bool
 }
 
 var (
@@ -633,6 +639,133 @@ func InvalidateAgentRulesCache() {
 	mcpReadableCacheMu.Lock()
 	mcpReadableCache = make(map[string]bool)
 	mcpReadableCacheMu.Unlock()
+}
+
+// agentRuleMetadata bóc metadata scope khỏi frontmatter của rule.
+//
+// Cursor khai báo .mdc bằng "alwaysApply" + "globs"; AGENTS.md thường không có frontmatter.
+// Chỉ nhận scope khi người dùng khai báo tường minh, vì đoán sai sẽ ẩn mất rule đang áp dụng
+// thật. AGENTS.md nằm trong thư mục con thì scope tự nhiên chính là thư mục chứa nó — cùng
+// nhãn "(Scope: .../)" mà header ta đã in ra.
+func agentRuleMetadata(meta map[string]interface{}, relSlash string) ([]string, bool) {
+	required := false
+	var scopes []string
+	declaredScope := false
+	if meta != nil {
+		required = metaBoolTrue(meta["alwaysApply"]) || metaBoolTrue(meta["always_apply"]) || metaBoolTrue(meta["required"])
+		for _, key := range []string{"globs", "glob", "applyTo", "scope", "scopes", "paths"} {
+			if !metaHasKey(meta, key) {
+				continue
+			}
+			// Có khai báo tường minh thì tôn trọng khai báo, kể cả khi normalize ra toàn cục.
+			declaredScope = true
+			for _, value := range metaStringList(meta[key]) {
+				if normalized := normalizeRuleScope(value); normalized != "" {
+					scopes = append(scopes, normalized)
+				}
+			}
+		}
+	}
+	if len(scopes) == 0 && required {
+		return nil, true
+	}
+	// AGENTS.md không khai báo glob thì scope tự nhiên là thư mục chứa nó. File khai báo glob
+	// toàn cục ("**", "*.ts") là policy chung mọi nơi: gán nhầm scope ".cursor/rules/" sẽ đẩy
+	// rule xuống dạng deferred và model có thể không bao giờ Read nó.
+	if len(scopes) == 0 && !declaredScope {
+		dir := strings.ToLower(filepath.ToSlash(filepath.Clean(filepath.Dir(relSlash))))
+		if dir != "." && dir != "" && dir != "/" {
+			scopes = append(scopes, dir+"/")
+		}
+	}
+	return dedupeRuleScopes(scopes), required
+}
+
+func metaBoolTrue(value interface{}) bool {
+	switch typed := value.(type) {
+	case bool:
+		return typed
+	case string:
+		switch strings.ToLower(strings.TrimSpace(typed)) {
+		case "true", "yes", "1", "always":
+			return true
+		}
+	}
+	return false
+}
+
+func metaStringList(value interface{}) []string {
+	switch typed := value.(type) {
+	case string:
+		return strings.Split(typed, ",")
+	case []interface{}:
+		out := make([]string, 0, len(typed))
+		for _, item := range typed {
+			if text, ok := item.(string); ok {
+				out = append(out, text)
+			}
+		}
+		return out
+	case []string:
+		return typed
+	}
+	return nil
+}
+
+// normalizeRuleScope đổi glob thành prefix thư mục ("src/**" -> "src/"). Pattern toàn cục
+// (bắt đầu bằng glob như "**", "*.ts", hoặc glob nằm giữa như "src/*/internal") trả về rỗng:
+// chúng áp dụng mọi nơi nên không có prefix để defer, rule phải ở lại nguyên văn trong context.
+func normalizeRuleScope(value string) string {
+	trimmed := strings.TrimSpace(strings.Trim(value, "\"'"))
+	if trimmed == "" {
+		return ""
+	}
+	normalized := strings.ToLower(filepath.ToSlash(filepath.Clean(trimmed)))
+	if normalized == "*" || strings.HasPrefix(normalized, "**") {
+		return ""
+	}
+	for strings.HasSuffix(normalized, "*") {
+		normalized = strings.TrimSuffix(normalized, "*")
+	}
+	normalized = strings.TrimSuffix(normalized, "/")
+	if normalized == "" || normalized == "." || normalized == "/" {
+		return ""
+	}
+	if strings.Contains(normalized, "*") {
+		// glob nằm giữa pattern không suy ra được prefix an toàn -> coi như toàn cục
+		return ""
+	}
+	return normalized + "/"
+}
+
+// metaHasKey kiểm tra khoá frontmatter không phân biệt hoa thường. Cần tách riêng với
+// metaStringList để phân biệt "không khai báo glob" (fallback theo thư mục chứa file) với
+// "khai báo glob toàn cục" (phải giữ inline).
+func metaHasKey(meta map[string]interface{}, keys ...string) bool {
+	if len(meta) == 0 {
+		return false
+	}
+	for _, key := range keys {
+		for actual := range meta {
+			if strings.EqualFold(strings.TrimSpace(actual), key) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func dedupeRuleScopes(scopes []string) []string {
+	seen := make(map[string]struct{}, len(scopes))
+	out := make([]string, 0, len(scopes))
+	for _, scope := range scopes {
+		if _, ok := seen[scope]; ok {
+			continue
+		}
+		seen[scope] = struct{}{}
+		out = append(out, scope)
+	}
+	return out
 }
 
 // mergeLocalAgentRules 递归发现工作区各层级目录下的 AGENTS.md / AGENT.md 文件，并按层级合并至 requestContext.Rules。
@@ -731,7 +864,7 @@ func mergeLocalAgentRules(requestContext *agentv1.RequestContext) {
 			}
 
 			content := string(contentBytes)
-			_, body := parseFrontmatter(content)
+			meta, body := parseFrontmatter(content)
 			ruleText := strings.TrimSpace(body)
 			if ruleText == "" {
 				ruleText = strings.TrimSpace(content)
@@ -751,11 +884,14 @@ func mergeLocalAgentRules(requestContext *agentv1.RequestContext) {
 				depth = len(parts) - 1
 			}
 
+			scopes, required := agentRuleMetadata(meta, relSlash)
 			rootDiscovered = append(rootDiscovered, discoveredAgentRule{
 				fullPath: absPath,
 				relPath:  relSlash,
 				depth:    depth,
 				content:  ruleText,
+				scopes:   scopes,
+				required: required,
 			})
 			return nil
 		})
@@ -797,9 +933,14 @@ func mergeLocalAgentRules(requestContext *agentv1.RequestContext) {
 		}
 
 		formatted := fmt.Sprintf("%s\n\n%s", header, item.content)
+		// ScopedTo/IsRequired là field có sẵn của protocol nhưng trước đây ta không điền,
+		// nên engine.go không có cách nào biết rule chỉ thuộc một thư mục -> attach nguyên văn
+		// mọi AGENTS.md của mọi subfolder vào mọi request.
 		requestContext.Rules = append(requestContext.Rules, &agentv1.CursorRule{
-			FullPath: item.fullPath,
-			Content:  formatted,
+			FullPath:   item.fullPath,
+			Content:    formatted,
+			ScopedTo:   item.scopes,
+			IsRequired: &item.required,
 		})
 	}
 }

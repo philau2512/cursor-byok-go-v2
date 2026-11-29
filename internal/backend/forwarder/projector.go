@@ -2,9 +2,12 @@
 package forwarder
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
+	"strconv"
 	"strings"
 
 	"google.golang.org/protobuf/encoding/protojson"
@@ -76,13 +79,15 @@ func (projector *HistoryProjector) ProjectPromptReplay(conversation *Conversatio
 		return nil, nil
 	}
 	entries := replayablePromptProjectionEntries(conversation.Entries)
-	priorToolCallDistances := computeHistoricalToolResultDistances(conversation, entries)
+	pruneScope := replayPruneScope{
+		protectedPaths: computeHistoricalProtectedToolPaths(conversation, entries),
+	}
 	messages := make([]modeladapter.Message, 0, len(entries)*2)
 	seenToolCalls := make(map[string]struct{})
 	openToolCalls := make(map[string]struct{})
 	toolCallMessageIndexes := make(map[string]int)
 	var lastEmittedStaticRequestContext string
-	for entryIndex, entry := range entries {
+	for _, entry := range entries {
 		switch strings.TrimSpace(entry.Kind) {
 		case "model_message":
 			var payload modelMessageEntryPayload
@@ -221,7 +226,7 @@ func (projector *HistoryProjector) ProjectPromptReplay(conversation *Conversatio
 						contentToTest = replayMessage.Content
 					}
 				}
-				if prunedText, pruned := historicalToolResultPruneStub(conversation, entry, entryIndex, priorToolCallDistances, toolName, contentToTest, payload.Arguments); pruned {
+				if prunedText, pruned := historicalToolResultPruneStub(conversation, entry, pruneScope, toolName, contentToTest, payload.Arguments); pruned {
 					messages = append(messages, modeladapter.Message{
 						Role:       "tool",
 						Name:       toolName,
@@ -269,7 +274,7 @@ func (projector *HistoryProjector) ProjectPromptReplay(conversation *Conversatio
 				for _, replay := range replayMessages {
 					if strings.TrimSpace(replay.Role) == "tool" {
 						toolName := firstNonEmpty(strings.TrimSpace(replay.Name), strings.TrimSpace(payload.ToolName))
-						if prunedText, pruned := historicalToolResultPruneStub(conversation, entry, entryIndex, priorToolCallDistances, toolName, replay.Content, payload.Arguments); pruned {
+						if prunedText, pruned := historicalToolResultPruneStub(conversation, entry, pruneScope, toolName, replay.Content, payload.Arguments); pruned {
 							replay.Content = prunedText
 						} else {
 							replay.Content = limitProjectedToolResultReplayWithOptions(toolName, replay.Content, payload.ResultText, true, historicalToolResult, false)
@@ -294,7 +299,7 @@ func (projector *HistoryProjector) ProjectPromptReplay(conversation *Conversatio
 				effectiveArguments = "{}"
 			}
 			toolContent := limitProjectedToolResultReplayWithOptions(payload.ToolName, payload.ResultText, "", false, historicalToolResult, false)
-			if prunedText, pruned := historicalToolResultPruneStub(conversation, entry, entryIndex, priorToolCallDistances, payload.ToolName, payload.ResultText, payload.Arguments); pruned {
+			if prunedText, pruned := historicalToolResultPruneStub(conversation, entry, pruneScope, payload.ToolName, payload.ResultText, payload.Arguments); pruned {
 				toolContent = prunedText
 			}
 			messages = append(messages,
@@ -565,10 +570,34 @@ func isHistoricalReplayToolResultDistance(conversation *ConversationFile, entry 
 	return currentTurnSeq > 0 && (currentTurnSeq-entry.TurnSeq) >= threshold
 }
 
-// computeHistoricalToolResultDistances tính khoảng cách theo số lượng tool_result đã hoàn tất
-// trước ranh giới turn hiện tại (entry.TurnSeq < currentTurnSeq). Vì chỉ đếm các turn đã đóng,
-// khoảng cách này bất biến trong suốt mọi provider pass của turn hiện tại -> giữ nguyên prefix cache.
-func computeHistoricalToolResultDistances(conversation *ConversationFile, entries []HistoryEntry) map[int]int64 {
+// replayPruneScope gom dẫn xuất của history mà quyết định prune cần: tập path thuộc "vòng tác vụ".
+// Đã bỏ khoảng cách theo SỐ tool_result: nó đếm hạng của entry trong tập lịch sử, nên một turn
+// dài tự xoá chính mình ngay khi turn kế bắt đầu — mọi result trừ khoảng 6-8 result cuối bị stub
+// trong cùng một request. Trên conversation 6026ab9f, request đầu turn 2 mất 63.823 token bằng
+// chứng của turn 1 và cache hit rơi từ 98,2% xuống 29,3% vì prefix bị viết lại.
+type replayPruneScope struct {
+	protectedPaths []protectedToolPath
+}
+
+type protectedToolPath struct {
+	normalized string
+	turnSeq    int64
+}
+
+// computeHistoricalProtectedToolPaths đánh dấu đường nào thuộc vòng làm việc: path được user
+// attach trong request_context/selected_context của một turn, hoặc bị ghi/sửa bởi một edit tool.
+// Read/diff của những path này dùng ngưỡng prune dài hơn (taskFilePrune*) thay vì ngưỡng mặc định.
+//
+// Hiệu năng: vòng chiếu này chạy 2-3 lần mỗi request và payload request_context là payload
+// lớn nhất (thân file hàng chục KB). Đo trên benchmark nội bộ (10 turn x 132KB payload):
+// protojson.Unmarshal đầy đủ tốn 7.8MB alloc, token-walk chỉ còn 5.0MB vì thân file được
+// ăn qua mà không cấp phát string; cửa sổ quét giữ mức alloc PHẲNG theo tuổi session
+// (12.8MB ở 24 turn, 13.4MB ở 96 turn) thay vì tăng tuyến tính.
+//
+// Prefix cache: kết quả chỉ nhìn entry đã đóng (TurnSeq < currentTurnSeq) và mỗi path lưu kèm
+// turnSeq lần chạm, nên quyết định của một entry chỉ phụ thuộc dữ liệu turn <= turn của nó. Turn
+// mới mở ra không thể un-prune một entry đã prune -> history append-only, prefix ổn định.
+func computeHistoricalProtectedToolPaths(conversation *ConversationFile, entries []HistoryEntry) []protectedToolPath {
 	if conversation == nil || len(entries) == 0 {
 		return nil
 	}
@@ -576,32 +605,453 @@ func computeHistoricalToolResultDistances(conversation *ConversationFile, entrie
 	if currentTurnSeq <= 0 {
 		return nil
 	}
-	historicalIndexes := make([]int, 0, len(entries)/2)
-	for index, entry := range entries {
-		if strings.TrimSpace(entry.Kind) != "tool_result" {
+	// Early-out rẻ: không có tool_result lịch sử nào đủ dài để bị prune thì khỏi cần biết path
+	// nào thuộc vòng làm việc.
+	prunable := false
+	for _, entry := range entries {
+		if entry.TurnSeq <= 0 || entry.TurnSeq >= currentTurnSeq {
 			continue
 		}
-		if entry.TurnSeq > 0 && entry.TurnSeq < currentTurnSeq {
-			historicalIndexes = append(historicalIndexes, index)
+		if strings.TrimSpace(entry.Kind) == "tool_result" && len(entry.Payload) > 2000 {
+			prunable = true
+			break
 		}
 	}
-	if len(historicalIndexes) == 0 {
+	if !prunable {
 		return nil
 	}
-	distances := make(map[int]int64, len(historicalIndexes))
-	total := len(historicalIndexes)
-	for pos, entryIndex := range historicalIndexes {
-		distances[entryIndex] = int64(total - 1 - pos)
+	// Chỉ quét các payload còn có thể ảnh hưởng quyết định. Một Read ở turn T được nới ngưỡng
+	// khi currentTurnSeq - T < taskFilePruneTurnDistance, và nó chỉ được bảo vệ bởi lần chạm
+	// trong taskFileProtectionTurnSpan turn trước đó, nên mọi lần chạm cần xét nằm trong
+	// taskPathScanWindowTurns gần nhất. Payload cũ hơn thì không đọc -> cắt được chi phí quét
+	// theo tuổi session thay vì quét toàn bộ lịch sử mỗi lần chiếu.
+	scanFrom := currentTurnSeq - taskPathScanWindowTurns
+	if scanFrom < 1 {
+		scanFrom = 1
 	}
-	return distances
+	// Lưu MỌI cặp (path, turn) chạm, không chỉ turn đầu hay turn cuối: path chạm ở turn 1 rồi
+	// turn 10 phải vẫn được bảo vệ cho entry ở turn 5. Giữ theo thứ tự entry đã duyệt nên tập
+	// này chỉ lớn dần (append-only) -> quyết định của một entry không bao giờ đổi.
+	touches := make([]protectedToolPath, 0, 8)
+	seen := make(map[string]struct{}, 8)
+	record := func(rawPath string, turnSeq int64) {
+		normalized := normalizeProtectedToolPath(rawPath)
+		if normalized == "" || turnSeq <= 0 {
+			return
+		}
+		key := normalized + "\x00" + strconv.FormatInt(turnSeq, 10)
+		if _, exists := seen[key]; exists {
+			return
+		}
+		seen[key] = struct{}{}
+		touches = append(touches, protectedToolPath{normalized: normalized, turnSeq: turnSeq})
+	}
+	for _, entry := range entries {
+		if entry.TurnSeq < scanFrom || entry.TurnSeq >= currentTurnSeq {
+			continue
+		}
+		switch strings.TrimSpace(entry.Kind) {
+		case "request_context":
+			for _, path := range extractAttachedFilePaths(entry.Payload) {
+				record(path, entry.TurnSeq)
+			}
+		case "user_message":
+			// File user attach trực tiếp vào message (@-reference) cũng thuộc vòng làm việc.
+			for _, path := range extractAttachedFilePaths(entry.Payload) {
+				record(path, entry.TurnSeq)
+			}
+		case "tool_result":
+			// Pre-filter byte trước khi decode: payload tool_result của Read mang nguyên thân
+			// file, trong khi Grep/Shell/Ls không bao giờ tạo ra path được bảo vệ.
+			if !mentionsEditToolName(entry.Payload) {
+				continue
+			}
+			var payload toolResultEntryPayload
+			if err := json.Unmarshal(entry.Payload, &payload); err != nil {
+				continue
+			}
+			if !isEditToolReplayName(payload.ToolName) {
+				continue
+			}
+			if path := extractPathFromArgs(payload.Arguments); path != "" {
+				record(path, entry.TurnSeq)
+				continue
+			}
+			record(extractEditedPathFromResult(payload.ResultText), entry.TurnSeq)
+		}
+	}
+	if len(touches) == 0 {
+		return nil
+	}
+	return touches
 }
 
-func historicalToolResultPruneStub(conversation *ConversationFile, entry HistoryEntry, entryIndex int, priorToolCallDistances map[int]int64, toolName string, contentToTest string, arguments string) (string, bool) {
-	if conversation == nil || entry.TurnSeq <= 0 || len(priorToolCallDistances) == 0 {
+// mentionsEditToolName kiểm tra nhanh payload có nhắc edit tool nào không. Chuỗi khớp cả trong
+// value cũng chỉ làm thừa một lần decode chứ không làm sai tập path (isEditToolReplayName vẫn lọc
+// lại sau đó), trong khi bỏ qua payload không chứa cái tên nào là chắc chắn an toàn.
+func mentionsEditToolName(payload []byte) bool {
+	for _, name := range []string{"PatchEditLines", "PatchEditSpan", "PatchEdit", "Write", "Edit"} {
+		if bytes.Contains(payload, []byte(name)) {
+			return true
+		}
+	}
+	return false
+}
+
+// extractAttachedFilePaths lấy danh sách path file được attach mà không dựng cả message proto.
+// Nó đọc key của object `fileContents`/`file_contents` và value của `path`/`relativePath` trong
+// mảng `selected_context.files`. Toàn bộ thân file được Skip (không cấp phát string).
+//
+// Đi theo cấu trúc JSON (thay vì tìm chuỗi con) nên không thể khớp nhầm vào nội dung file: text
+// "fileContents" nằm bên trong một value sẽ không bao giờ được coi là key.
+func extractAttachedFilePaths(payload []byte) []string {
+	if len(payload) == 0 {
+		return nil
+	}
+	decoder := json.NewDecoder(bytes.NewReader(payload))
+	if !consumeObjectOpen(decoder) {
+		return nil
+	}
+	paths := make([]string, 0, 4)
+	for decoder.More() {
+		key, ok := nextObjectKey(decoder)
+		if !ok {
+			return paths
+		}
+		switch key {
+		case "fileContents", "file_contents":
+			nested, ok := readObjectKeys(decoder)
+			if !ok {
+				return paths
+			}
+			paths = append(paths, nested...)
+		case "selectedContext", "selected_context":
+			found, ok := readSelectedContextPaths(decoder)
+			if !ok {
+				return paths
+			}
+			paths = append(paths, found...)
+		default:
+			if ok := skipJSONValue(decoder); !ok {
+				return paths
+			}
+		}
+	}
+	return paths
+}
+
+func consumeObjectOpen(decoder *json.Decoder) bool {
+	token, err := decoder.Token()
+	if err != nil {
+		return false
+	}
+	delim, ok := token.(json.Delim)
+	return ok && delim == '{'
+}
+
+func nextObjectKey(decoder *json.Decoder) (string, bool) {
+	token, err := decoder.Token()
+	if err != nil {
 		return "", false
 	}
-	toolCallDistance, ok := priorToolCallDistances[entryIndex]
-	if !ok {
+	key, ok := token.(string)
+	return key, ok
+}
+
+// skipJSONValue tieu thu tron ven mot value ma khong cap phat noi dung. encoding/json
+// khong co Skip, nen de quy theo Delim; do sau long cua payload proto huu han.
+// mở đầu và ăn tới token đóng tương ứng, nên object/array lồng nhau không cần đệ quy tay.
+func skipJSONValue(decoder *json.Decoder) bool {
+	token, err := decoder.Token()
+	if err != nil {
+		return false
+	}
+	delim, isDelim := token.(json.Delim)
+	if !isDelim {
+		return true // scalar da bi tieu thu chinh boi Token()
+	}
+	switch delim {
+	case '{':
+		for decoder.More() {
+			if _, ok := nextObjectKey(decoder); !ok {
+				return false
+			}
+			if !skipJSONValue(decoder) {
+				return false
+			}
+		}
+	case '[':
+		for decoder.More() {
+			if !skipJSONValue(decoder) {
+				return false
+			}
+		}
+	default:
+		return false // Delim dong roi le
+	}
+	_, err = decoder.Token() // token dong cua object/array
+	return err == nil
+}
+
+// readObjectKeys đọc danh sách key của object ngay trước mắt rồi ăn hết value của chúng.
+func readObjectKeys(decoder *json.Decoder) ([]string, bool) {
+	if !consumeObjectOpen(decoder) {
+		return nil, false
+	}
+	keys := make([]string, 0, 4)
+	for decoder.More() {
+		key, ok := nextObjectKey(decoder)
+		if !ok {
+			return keys, false
+		}
+		keys = append(keys, key)
+		if ok := skipJSONValue(decoder); !ok {
+			return keys, false
+		}
+	}
+	// ăn token đóng '}'
+	if _, err := decoder.Token(); err != nil {
+		return keys, false
+	}
+	return keys, true
+}
+
+// readSelectedContextPaths tìm mảng files trong selected_context và lấy path/relativePath của
+// từng phần tử. Các field khác (rules, commands...) được Skip.
+func readSelectedContextPaths(decoder *json.Decoder) ([]string, bool) {
+	if !consumeObjectOpen(decoder) {
+		return nil, false
+	}
+	paths := make([]string, 0, 4)
+	for decoder.More() {
+		key, ok := nextObjectKey(decoder)
+		if !ok {
+			return paths, false
+		}
+		if key != "files" {
+			if ok := skipJSONValue(decoder); !ok {
+				return paths, false
+			}
+			continue
+		}
+		if !consumeArrayOpen(decoder) {
+			return paths, false
+		}
+		for decoder.More() {
+			found, ok := readPathStringsFromObject(decoder)
+			if !ok {
+				return paths, false
+			}
+			paths = append(paths, found...)
+		}
+		if _, err := decoder.Token(); err != nil {
+			return paths, false
+		}
+	}
+	if _, err := decoder.Token(); err != nil {
+		return paths, false
+	}
+	return paths, true
+}
+
+func consumeArrayOpen(decoder *json.Decoder) bool {
+	token, err := decoder.Token()
+	if err != nil {
+		return false
+	}
+	delim, ok := token.(json.Delim)
+	return ok && delim == '['
+}
+
+// readPathStringsFromObject đọc một object phần tử, gom value string của path/relativePath rồi
+// ăn phần còn lại.
+func readPathStringsFromObject(decoder *json.Decoder) ([]string, bool) {
+	if !consumeObjectOpen(decoder) {
+		// Phần tử có thể không phải object: bỏ qua nếu là scalar, trả lỗi nếu Delim lạ.
+		if ok := skipJSONValue(decoder); !ok {
+			return nil, false
+		}
+		return nil, true
+	}
+	values := make([]string, 0, 2)
+	for decoder.More() {
+		key, ok := nextObjectKey(decoder)
+		if !ok {
+			return values, false
+		}
+		switch key {
+		case "path", "relativePath", "relative_path":
+			token, err := decoder.Token()
+			if err != nil {
+				return values, false
+			}
+			if text, isString := token.(string); isString && strings.TrimSpace(text) != "" {
+				values = append(values, text)
+			}
+		default:
+			if ok := skipJSONValue(decoder); !ok {
+				return values, false
+			}
+		}
+	}
+	if _, err := decoder.Token(); err != nil {
+		return values, false
+	}
+	return values, true
+}
+
+// payloadMentionsAny là bộ lọc tiền kiểm rẻ trên byte đã lưu, dùng để bỏ qua protojson.Unmarshal
+// cho những entry chắc chắn không chứa field cần đọc. So khớp một phần tên field (không cần
+// biết camelCase hay snake_case) nên vẫn bắt được cả hai kiểu payload history.
+func payloadMentionsAny(payload []byte, fragments ...string) bool {
+	if len(payload) == 0 {
+		return false
+	}
+	for _, fragment := range fragments {
+		if bytes.Contains(payload, []byte(fragment)) {
+			return true
+		}
+	}
+	return false
+}
+
+// isTaskFilePath báo path có thuộc vòng làm việc của session không (được user attach hoặc bị
+// edit tool ghi ở turn <= entryTurnSeq).
+//
+// Đây CHỈ là điều kiện chọn NGƯỠNG prune dài hơn, không phải miễn dịch vĩnh viễn: nếu miễn
+// dịch vĩnh viễn thì mỗi file từng chạm tới sẽ giữ nguyên nội dung tới hết session (50 file ×
+// ~8KB ≈ 400KB tool-result bị đóng băng, mà projectedConversationMaxTokens không phải bộ trim).
+// Ngưỡng dài hơn vẫn phân rã theo khoảng cách nên history luôn tiến về stub.
+func (scope replayPruneScope) isTaskFilePath(rawPath string, entryTurnSeq int64) bool {
+	normalized := normalizeProtectedToolPath(rawPath)
+	if normalized == "" || len(scope.protectedPaths) == 0 {
+		return false
+	}
+	for _, candidate := range scope.protectedPaths {
+		if candidate.turnSeq > entryTurnSeq {
+			continue
+		}
+		// Lần chạm phải còn "ấm" so với turn của entry, nếu không một file attach từ turn 1
+		// sẽ được coi là đang làm việc tới hết session.
+		if entryTurnSeq-candidate.turnSeq > taskFileProtectionTurnSpan {
+			continue
+		}
+		if taskFilePathsMatch(candidate.normalized, normalized) {
+			return true
+		}
+	}
+	return false
+}
+
+// taskFilePathsMatch khớp path theo BIÊN SEGMENT và từ chối khớp basename trần.
+//
+// Khớp đuôi tự do từng khiến "Row.tsx" bảo vệ luôn src/Row.tsx, frontend/Row.tsx và
+// tests/Row.tsx; với các basename phổ biến (index.tsx, types.go, main.go) đây là over-match
+// hàng loạt. Cho phép một phía tương đối (args của Read) khớp với phía tuyệt đối
+// (request_context) nhưng phía ngắn hơn phải còn ít nhất một dấu '/', tức là một thư mục.
+func taskFilePathsMatch(candidate string, path string) bool {
+	if candidate == path {
+		return true
+	}
+	shorter, longer := candidate, path
+	if len(path) < len(candidate) {
+		shorter, longer = path, candidate
+	}
+	if !strings.Contains(shorter, "/") {
+		return false
+	}
+	return strings.HasSuffix(longer, "/"+shorter)
+}
+
+func normalizeProtectedToolPath(rawPath string) string {
+	trimmed := strings.TrimSpace(filepath.ToSlash(rawPath))
+	if trimmed == "" {
+		return ""
+	}
+	trimmed = strings.ToLower(trimmed)
+	for len(trimmed) > 1 && strings.HasSuffix(trimmed, "/") {
+		trimmed = strings.TrimSuffix(trimmed, "/")
+	}
+	// Bỏ drive letter Windows để c:/proj/app.tsx và /proj/app.tsx so khớp được với nhau.
+	if len(trimmed) >= 2 && trimmed[1] == ':' {
+		trimmed = trimmed[2:]
+	}
+	for strings.HasPrefix(trimmed, "./") {
+		trimmed = strings.TrimPrefix(trimmed, "./")
+	}
+	return trimmed
+}
+
+func isEditToolReplayName(toolName string) bool {
+	switch strings.TrimSpace(toolName) {
+	case "Write", "Edit", "PatchEdit", "PatchEditLines", "PatchEditSpan":
+		return true
+	default:
+		return false
+	}
+}
+
+// extractEditedPathFromResult đọc path từ JSON result của edit tool khi arguments không có.
+func extractEditedPathFromResult(resultText string) string {
+	trimmed := strings.TrimSpace(resultText)
+	if trimmed == "" || !strings.HasPrefix(trimmed, "{") {
+		return ""
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &payload); err != nil {
+		return ""
+	}
+	for _, key := range []string{"path", "file_path", "filePath"} {
+		if value, ok := payload[key].(string); ok && strings.TrimSpace(value) != "" {
+			return strings.TrimSpace(value)
+		}
+	}
+	if success, ok := payload["success"].(map[string]any); ok {
+		for _, key := range []string{"path", "file_path", "filePath"} {
+			if value, ok := success[key].(string); ok && strings.TrimSpace(value) != "" {
+				return strings.TrimSpace(value)
+			}
+		}
+	}
+	return ""
+}
+
+const (
+	skillReadPruneTurnDistance = 2
+	// taskFilePruneTurnDistance là ngưỡng dành cho file nằm trong vòng làm việc (được attach
+	// hoặc được edit). File khám phá prune ở 4 turn; file nhiệm vụ sống tới 12 turn: đủ để model
+	// không mù code giữa một refactor, nhưng vẫn phân rã để session dài không giữ vĩnh viễn.
+	taskFilePruneTurnDistance = 12
+	// taskFileProtectionTurnSpan: lần chạm path phải xảy ra không xa hơn span này tính tới turn
+	// của entry đang xét. Không có nó thì một file attach ở turn 1 sẽ được coi là "đang làm
+	// việc" cho tới hết session.
+	taskFileProtectionTurnSpan = 12
+	// taskPathScanWindowTurns là trần số turn mà vòng dẫn xuất phải quét payload, suy ra từ hai
+	// ngưỡng trên: entry cần bảo vệ có turn cách currentTurnSeq < taskFilePruneTurnDistance, và
+	// lần chạm hợp lệ cách entry đó <= taskFileProtectionTurnSpan.
+	taskPathScanWindowTurns = taskFilePruneTurnDistance + taskFileProtectionTurnSpan
+)
+
+// isSkillInstructionRead nhận hợp đồng skill của một Read.
+//
+// Ưu tiên ĐƯỜNG DẪN. Bản cũ chỉ xét nội dung nên khớp cả file thường tình cờ nhắc tới
+// "/skills/" (README, script, file test) -> những file nhiệm vụ đó bị prune theo nhịp của
+// skill. Chuỗi "\skills\" không cần thiết nữa vì normalizeProtectedToolPath đã đổi
+// separator về '/'.
+func isSkillInstructionRead(entryPath string, content string) bool {
+	normalized := normalizeProtectedToolPath(entryPath)
+	if strings.Contains(normalized, "/skills/") || strings.HasSuffix(normalized, "/skill.md") {
+		return true
+	}
+	// Fallback theo nội dung: chỉ tin front-matter đặc trưng của skill trong repo này.
+	return strings.Contains(content, "name: ak-")
+}
+
+// historicalToolResultPruneStub quyết định một tool_result đã đóng được thay bằng stub chưa.
+// Chỉ xét TUỔI THEO TURN (turnDistance), không xét số lượng result đã đóng: result của turn
+// liền trước phải còn nguyên văn để model không quên việc vừa làm.
+func historicalToolResultPruneStub(conversation *ConversationFile, entry HistoryEntry, scope replayPruneScope, toolName string, contentToTest string, arguments string) (string, bool) {
+	if conversation == nil || entry.TurnSeq <= 0 {
 		return "", false
 	}
 	currentTurnSeq := conversation.NextTurnSeq - 1
@@ -614,17 +1064,30 @@ func historicalToolResultPruneStub(conversation *ConversationFile, entry History
 	}
 
 	trimmedTool := strings.TrimSpace(toolName)
+	// Chỉ Read/edit mới có khái niệm "file nhiệm vụ"; parse args + tra map cho mọi tool_result
+	// là lãng phí vì Grep/Shell/Ls không bao giờ được bảo vệ theo path.
+	entryPath := ""
+	if strings.EqualFold(trimmedTool, "Read") || isEditToolReplayName(trimmedTool) {
+		entryPath = extractPathFromArgs(arguments)
+	}
+	// File trong vòng làm việc được nới ngưỡng chứ không miễn dịch: đây là fix trực tiếp cho
+	// việc model "không còn nhìn thấy code" giữa refactor (snapshot cũ stub file mục tiêu tới
+	// 4 lần), đồng thời vẫn đảm bảo history phân rã khi task đã qua.
+	turnThreshold := int64(4)
+	if entryPath != "" && scope.isTaskFilePath(entryPath, entry.TurnSeq) {
+		turnThreshold = taskFilePruneTurnDistance
+	}
 	switch {
 	case strings.EqualFold(trimmedTool, "Grep"):
-		if turnDistance >= 2 || toolCallDistance >= 4 {
+		if turnDistance >= 2 {
 			return "[Previous grep output truncated to save context]", true
 		}
 	case strings.EqualFold(trimmedTool, "Glob"):
-		if turnDistance >= 2 || toolCallDistance >= 4 {
+		if turnDistance >= 2 {
 			return "[Previous glob output truncated to save context]", true
 		}
 	case strings.EqualFold(trimmedTool, "Shell"):
-		if turnDistance >= 4 || toolCallDistance >= 6 {
+		if turnDistance >= 4 {
 			cmd := extractShellCommandFromArgs(arguments)
 			if len(cmd) > 60 {
 				cmd = cmd[:60] + "..."
@@ -635,30 +1098,33 @@ func historicalToolResultPruneStub(conversation *ConversationFile, entry History
 			return "[Previous shell output truncated to save context]", true
 		}
 	case strings.EqualFold(trimmedTool, "Ls") || strings.EqualFold(trimmedTool, "DirectoryList"):
-		if turnDistance >= 4 || toolCallDistance >= 6 {
+		if turnDistance >= 4 {
 			return "[Previous directory listing truncated to save context]", true
 		}
 	case strings.EqualFold(trimmedTool, "Read"):
 		if strings.Contains(contentToTest, "data_blob_id") || strings.Contains(contentToTest, "dataBlobId") {
 			return "", false
 		}
-		if strings.Contains(contentToTest, "name: ak-") || strings.Contains(contentToTest, "/skills/") || strings.Contains(contentToTest, "\\skills\\") {
-			return "[Previous skill instructions omitted to save context]", true
+		if isSkillInstructionRead(entryPath, contentToTest) {
+			if turnDistance >= skillReadPruneTurnDistance {
+				return "[Previous skill instructions omitted to save context]", true
+			}
+			return "", false
 		}
-		if turnDistance >= 4 || toolCallDistance >= 8 {
-			if path := extractPathFromArgs(arguments); path != "" {
-				return fmt.Sprintf("[Previous Read of %q truncated to save context; re-read if needed]", path), true
+		if turnDistance >= turnThreshold {
+			if entryPath != "" {
+				return fmt.Sprintf("[Previous Read of %q truncated to save context; re-read if needed]", entryPath), true
 			}
 			return "[Previous Read output truncated to save context; re-read if needed]", true
 		}
 	case trimmedTool == "CallMcpTool" || trimmedTool == "FetchMcpResource" || trimmedTool == "ListMcpResources" || trimmedTool == "WebFetch" || trimmedTool == "WebSearch":
-		if turnDistance >= 4 || toolCallDistance >= 8 {
+		if turnDistance >= 4 {
 			return fmt.Sprintf("[Previous %s output truncated to save context]", trimmedTool), true
 		}
-	case trimmedTool == "PatchEdit" || trimmedTool == "PatchEditLines" || trimmedTool == "PatchEditSpan" || trimmedTool == "Edit" || trimmedTool == "Write":
-		if turnDistance >= 4 || toolCallDistance >= 8 {
-			if path := extractPathFromArgs(arguments); path != "" {
-				return fmt.Sprintf("[Previous %s diff for %q truncated to save context]", trimmedTool, path), true
+	case isEditToolReplayName(trimmedTool):
+		if turnDistance >= turnThreshold {
+			if entryPath != "" {
+				return fmt.Sprintf("[Previous %s diff for %q truncated to save context]", trimmedTool, entryPath), true
 			}
 			return fmt.Sprintf("[Previous %s diff truncated to save context]", trimmedTool), true
 		}

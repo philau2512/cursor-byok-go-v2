@@ -330,8 +330,11 @@ type ToolCatalog interface {
 	Load(mode agentv1.AgentMode, subagentTypeName string) ([]json.RawMessage, []string, error)
 }
 
+// PromptReminders là tập reminder của một turn. Chỉ có hai kênh được compiler tiêu thụ:
+// PromptContexts (persist + replay qua history) và TailMessages (bọc thành prompt_context
+// ở cuối). Kênh SystemParts từng tồn tại nhưng không có reader nào trong repo — mọi policy
+// nhét vào đó đều bị vứt, nên đã bị xoá khỏi struct để không tái phạm.
 type PromptReminders struct {
-	SystemParts    []string
 	TailMessages   []modeladapter.Message
 	PromptContexts []PromptContextMessage
 }

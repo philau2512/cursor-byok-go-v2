@@ -6,10 +6,42 @@ import (
 	"encoding/json"
 	"strings"
 
+	agentv1 "cursor/gen/agentv1"
 	modeladapter "cursor/internal/backend/agent/model"
+	promptengine "cursor/internal/backend/agent/prompt"
 )
 
 const promptContextSourceSelectedCursorCommands = "selected_cursor_commands"
+
+// appendCursorCommandsEntry ghi block <cursor_commands> vào history chỉ khi thân lệnh đổi so với
+// bản gần nhất mà model còn nhìn thấy. Cursor giữ lệnh đã chọn và gửi lại nó ở MỌI turn của run,
+// nên ghi vô điều kiện khiến một lệnh 12 KB lặp cả chục lần trong cùng session. Không được rút
+// xuống còn tên + mô tả: BuildUserMessageReplayMessage cố ý không render cursor_commands, nên bản
+// persist này là bản duy nhất model thấy.
+func appendCursorCommandsEntry(
+	historyEntries []HistoryEntry,
+	pending []HistoryEntry,
+	userMessage *agentv1.UserMessage,
+	turnSeq int64,
+	requestID string,
+) []HistoryEntry {
+	commandMessage, ok := promptengine.BuildSelectedCursorCommandsReplayMessage(userMessage)
+	if !ok {
+		return pending
+	}
+	context := newPromptContextMessage(
+		promptContextSourceSelectedCursorCommands,
+		modeladapter.Message{Role: commandMessage.Role, Content: commandMessage.Content},
+		true,
+	)
+	combined := make([]HistoryEntry, 0, len(historyEntries)+len(pending)+1)
+	combined = append(combined, historyEntries...)
+	combined = append(combined, pending...)
+	if lastPromptContextContentHashForEntries(combined, context.Source) == context.ContentHash {
+		return pending
+	}
+	return append(pending, newPromptContextEntry(turnSeq, requestID, context))
+}
 
 func newPromptContextMessage(source string, message modeladapter.Message, persist bool) PromptContextMessage {
 	context := PromptContextMessage{

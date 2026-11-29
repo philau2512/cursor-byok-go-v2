@@ -176,10 +176,19 @@ func TestMemoryToolsCatalogGating(t *testing.T) {
 				t.Fatalf("%s must be allowed in %s", name, mode.String())
 			}
 		}
-		// Child subagent (subagentTypeName != "") dùng map agent -> phải được duyệt.
-		if !isToolAllowedInMode(agentv1.AgentMode_AGENT_MODE_AGENT, "explore", name) {
+		// Child subagent không có scope riêng (subagentTypeName != "") dùng map agent
+		// -> phải được duyệt.
+		if !isToolAllowedInMode(agentv1.AgentMode_AGENT_MODE_AGENT, "generalPurpose", name) {
 			t.Fatalf("%s must be allowed for child subagents", name)
 		}
+	}
+	// Explore là worker read-only theo scope riêng: được tra memory, không được ghi memory —
+	// người sở hữu bộ nhớ là conversation cha, nhận handoff rồi quyết định lưu.
+	if !isToolAllowedInMode(agentv1.AgentMode_AGENT_MODE_AGENT, "explore", "SearchMemory") {
+		t.Fatal("explore subagent must keep SearchMemory")
+	}
+	if isToolAllowedInMode(agentv1.AgentMode_AGENT_MODE_AGENT, "explore", "SaveMemory") {
+		t.Fatal("explore subagent must not write project memory")
 	}
 }
 

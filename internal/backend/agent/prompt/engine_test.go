@@ -446,23 +446,32 @@ func TestMergeLocalAgentRulesMultiLevel(t *testing.T) {
 		t.Fatal("compiled prompt missing root rule content")
 	}
 
-	// Verify packages/auth/AGENTS.md scope and content (frontmatter stripped)
-	if !strings.Contains(prompt, "# Project Rule: packages/auth/AGENTS.md (Scope: packages/auth/)") {
-		t.Fatal("compiled prompt missing packages/auth scope header")
+	// Rule của THƯ MỤC CON không còn inline nguyên văn nữa: nó mang ScopedTo nên bị hạ xuống bản
+	// chỉ mục (đường dẫn + scope + tóm tắt) để model tự Read khi làm việc trong phạm vi đó.
+	// Intent của test vẫn là "phát hiện đa cấp phải tới được model", nên kiểm mục chỉ mục trỏ
+	// đúng file và đúng nhãn scope.
+	if countDeferredRules(prompt) < 1 {
+		t.Fatal("compiled prompt has no deferred rule entry for scoped rules")
 	}
-	if !strings.Contains(prompt, "Auth instructions: Use RS256 for JWT tokens.") {
-		t.Fatal("compiled prompt missing auth rule content")
+	for _, want := range []struct{ path, summary string }{
+		{authRulePath, "Project Rule: packages/auth/AGENTS.md (Scope: packages/auth/)"},
+		{handlerRulePath, "Project Rule: services/core/handler/v1/agent.md (Scope: services/core/handler/v1/)"},
+	} {
+		if !strings.Contains(prompt, want.path) {
+			t.Fatalf("mục deferred thiếu đường dẫn %s", want.path)
+		}
+		if !strings.Contains(prompt, want.summary) {
+			t.Fatalf("mục deferred thiếu tóm tắt %q", want.summary)
+		}
+	}
+	if strings.Contains(prompt, "Auth instructions: Use RS256 for JWT tokens.") {
+		t.Fatal("rule scoped theo thư mục con không được inline nguyên văn")
+	}
+	if strings.Contains(prompt, "Handler instructions: Validate all request inputs.") {
+		t.Fatal("rule scoped sâu không được inline nguyên văn")
 	}
 	if strings.Contains(prompt, "description: Auth module rules") {
 		t.Fatal("compiled prompt should strip frontmatter yaml block")
-	}
-
-	// Verify services/core/handler/v1/agent.md scope and content
-	if !strings.Contains(prompt, "# Project Rule: services/core/handler/v1/agent.md (Scope: services/core/handler/v1/)") {
-		t.Fatal("compiled prompt missing services/core/handler/v1 scope header")
-	}
-	if !strings.Contains(prompt, "Handler instructions: Validate all request inputs.") {
-		t.Fatal("compiled prompt missing handler rule content")
 	}
 
 	// Verify ignored directories are not loaded
@@ -475,11 +484,15 @@ func TestMergeLocalAgentRulesMultiLevel(t *testing.T) {
 		t.Fatal("compiled prompt included rule exceeding max scan depth")
 	}
 
-	// Verify ordering: root should appear before packages/auth, and packages/auth before services/core/handler
+	// Verify ordering: root trước, rồi tới rule nông hơn, rồi rule sâu hơn. Rule thư mục con giờ
+	// là mục chỉ mục nên dò bằng đường dẫn của nó thay vì header inline.
 	rootIdx := strings.Index(prompt, "# Project Rule: AGENTS.md (Root Workspace)")
-	authIdx := strings.Index(prompt, "# Project Rule: packages/auth/AGENTS.md (Scope: packages/auth/)")
-	handlerIdx := strings.Index(prompt, "# Project Rule: services/core/handler/v1/agent.md (Scope: services/core/handler/v1/)")
+	authIdx := strings.Index(prompt, authRulePath)
+	handlerIdx := strings.Index(prompt, handlerRulePath)
 
+	if rootIdx < 0 || authIdx < 0 || handlerIdx < 0 {
+		t.Fatalf("rule marker missing: rootIdx=%d, authIdx=%d, handlerIdx=%d", rootIdx, authIdx, handlerIdx)
+	}
 	if rootIdx > authIdx || authIdx > handlerIdx {
 		t.Fatalf("rules ordering incorrect: rootIdx=%d, authIdx=%d, handlerIdx=%d", rootIdx, authIdx, handlerIdx)
 	}
@@ -825,6 +838,39 @@ func TestBuildRequestContextReplayMessagesDeduplicated(t *testing.T) {
 	}
 	if !strings.Contains(msgs3[0].Content, "Always be concise and accurate.") {
 		t.Fatalf("turn 3 missing updated rule content: %s", msgs3[0].Content)
+	}
+}
+
+// TestBuildRequestContextPutsTaskDataBeforeCapabilityCatalog khoá thứ tự block: catalog năng
+// lực (skills/subagents/mcp) phải nằm SAU dữ liệu nhiệm vụ của turn, không chặn giữa rules và
+// file đang làm việc.
+func TestBuildRequestContextPutsTaskDataBeforeCapabilityCatalog(t *testing.T) {
+	requestContext := &agentv1.RequestContext{
+		Env: &agentv1.RequestContextEnv{OsVersion: "win32", Shell: "bash", WorkspacePaths: []string{`d:\proj`}},
+		Rules: []*agentv1.CursorRule{
+			{FullPath: `d:\proj\.cursor\rules\style.mdc`, Content: "Comments in Vietnamese."},
+		},
+		AgentSkills: []*agentv1.AgentSkill{
+			{Description: "Protect prefix cache when editing replay.", FullPath: `d:\proj\.agents\skills\prefix-cache-stability\SKILL.md`},
+		},
+		FileContents: map[string]string{`d:\proj\src\Row.tsx`: "export const row = 1;\n"},
+	}
+
+	messages := BuildRequestContextReplayMessages(requestContext)
+	if len(messages) != 1 {
+		t.Fatalf("expected 1 request-context message, got %d", len(messages))
+	}
+	content := messages[0].Content
+	for _, required := range []string{"<rules>", "<current_file_contents>", "<agent_skills>"} {
+		if !strings.Contains(content, required) {
+			t.Fatalf("missing block %s:\n%s", required, content)
+		}
+	}
+	rulesAt := strings.Index(content, "<rules>")
+	taskAt := strings.Index(content, "<current_file_contents>")
+	catalogAt := strings.Index(content, "<agent_skills>")
+	if !(rulesAt < taskAt && taskAt < catalogAt) {
+		t.Fatalf("expected rules -> task data -> catalog, got rules=%d task=%d catalog=%d", rulesAt, taskAt, catalogAt)
 	}
 }
 

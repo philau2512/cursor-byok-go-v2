@@ -1715,11 +1715,19 @@ func (service *Service) handleMetadataIntent(intent InboundIntent) error {
 		if err != nil {
 			return err
 		}
-		entries = append(entries, modeEntry, newModeChangePromptContextEntry(stream.TurnSeq, stream.RequestID, intent.Mode))
+		entries = append(entries, modeEntry)
 		stream.mu.Lock()
+		modeChanged := normalizeMode(stream.Mode) != normalizeMode(intent.Mode)
 		stream.Mode = intent.Mode
 		stream.UpdatedAt = time.Now().UTC()
 		stream.mu.Unlock()
+		// metadata mode luôn được ghi; chỉ block model-visible mới gate theo mode thực đổi.
+		// Stream.Mode sau restart có thể chưa khớp history -> bỏ sót ở đây không nguy hiểm,
+		// vì active_mode_contract (mỗi turn) và mode_policy (gate theo hash, tự phát lại sau
+		// compaction) vẫn nói đúng mode hiện hành cho model.
+		if modeChanged {
+			entries = append(entries, newModeChangePromptContextEntry(stream.TurnSeq, stream.RequestID, intent.Mode))
+		}
 		if _, err := service.updateConversationMetaAndCheckpoint(stream, stream.ConversationID, func(item *ConversationFile) error {
 			if item == nil {
 				return nil
@@ -1848,7 +1856,7 @@ func (service *Service) driveProvider(stream *ActiveStream) error {
 			service.setTurnPhase(stream, TurnPhaseFailed)
 			return service.failStream(stream, "unknown", compileErr)
 		}
-		compiled = guardCompiledConversationForProvider(compiled)
+		compiled = guardCompiledConversationForProvider(compiled, service.resolveContextWindowTokens(modelName))
 		if stream != nil {
 			stream.mu.Lock()
 			stream.CachedCompiled = compiled
@@ -2869,7 +2877,7 @@ func (service *Service) checkpointCompiledConversation(stream *ActiveStream, con
 		log.Printf("forwarder checkpoint token estimate failed request_id=%s conversation_id=%s err=%v", strings.TrimSpace(activeStreamRequestID(stream)), strings.TrimSpace(conversation.ConversationID), err)
 		return CompiledConversation{}, false
 	}
-	guarded := guardCompiledConversationForProvider(compiled)
+	guarded := guardCompiledConversationForProvider(compiled, service.resolveContextWindowTokens(modelName))
 	if stream != nil {
 		stream.mu.Lock()
 		stream.CachedCompiled = guarded
@@ -3048,13 +3056,7 @@ func buildRunEntries(intent InboundIntent, effectiveMode agentv1.AgentMode, turn
 			Kind:      "user_message",
 			Payload:   payload,
 		})
-		if commandMessage, ok := promptengine.BuildSelectedCursorCommandsReplayMessage(normalized); ok {
-			entries = append(entries, newPromptContextEntry(turnSeq, intent.RequestID, newPromptContextMessage(
-				promptContextSourceSelectedCursorCommands,
-				modeladapter.Message{Role: commandMessage.Role, Content: commandMessage.Content},
-				true,
-			)))
-		}
+		entries = appendCursorCommandsEntry(historyEntries, entries, normalized, turnSeq, intent.RequestID)
 	}
 	if intent.UserMessage != nil {
 		normalized := normalizeUserMessageForStorage(intent.UserMessage)
@@ -3069,13 +3071,7 @@ func buildRunEntries(intent InboundIntent, effectiveMode agentv1.AgentMode, turn
 			Kind:      "user_message",
 			Payload:   payload,
 		})
-		if commandMessage, ok := promptengine.BuildSelectedCursorCommandsReplayMessage(normalized); ok {
-			entries = append(entries, newPromptContextEntry(turnSeq, intent.RequestID, newPromptContextMessage(
-				promptContextSourceSelectedCursorCommands,
-				modeladapter.Message{Role: commandMessage.Role, Content: commandMessage.Content},
-				true,
-			)))
-		}
+		entries = appendCursorCommandsEntry(historyEntries, entries, normalized, turnSeq, intent.RequestID)
 	}
 	modeEntry, err := newModeMetadataEntry(turnSeq, intent.RequestID, effectiveMode, intent.HasExplicitMode, intent.ModeSource)
 	if err != nil {
@@ -3085,7 +3081,11 @@ func buildRunEntries(intent InboundIntent, effectiveMode agentv1.AgentMode, turn
 		modeEntry,
 		newMetadataEntry(turnSeq, intent.RequestID, "run_request", buildRunRequestMetadata(intent)),
 	)
-	if intent.HasExplicitMode {
+	if intent.HasExplicitMode && modeChangedSince(historyEntries, effectiveMode) {
+		// Client nhét mode tường minh vào MỌI run intent, nên HasExplicitMode không chứng minh
+		// mode vừa đổi. Trước đây block mode_change vì vậy bị persist mỗi turn: văn bản giống
+		// hệt lặp vô hạn trong history, và còn nói sai sự thật ("the active mode changed to
+		// agent") ở turn mà chưa từng có mode nào khác.
 		entries = append(entries, newModeChangePromptContextEntry(turnSeq, intent.RequestID, effectiveMode))
 	}
 	return entries, nil
@@ -3129,6 +3129,43 @@ func newModeChangePromptContextEntry(turnSeq int64, requestID string, mode agent
 		},
 		true,
 	))
+}
+
+// lastRecordedModeAlias trả alias của mode gần nhất đã ghi metadata trong history,
+// "" khi chưa có. Metadata entry không thuộc isPromptReplayEntryKind nên compaction
+// giữ nguyên (compactedPromptProjectionEntries chỉ cắt entry prompt-visible); vì vậy
+// conversation.Entries thô là nguồn đáng tin cho câu hỏi "mode trước đó là gì".
+func lastRecordedModeAlias(entries []HistoryEntry) string {
+	for index := len(entries) - 1; index >= 0; index-- {
+		entry := entries[index]
+		if strings.TrimSpace(entry.Kind) != "metadata" || len(entry.Payload) == 0 {
+			continue
+		}
+		var payload metadataPayload
+		if err := json.Unmarshal(entry.Payload, &payload); err != nil {
+			continue
+		}
+		if strings.TrimSpace(payload.Type) != "mode" {
+			continue
+		}
+		if alias, ok := payload.Value["mode"].(string); ok {
+			if trimmed := strings.TrimSpace(alias); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return ""
+}
+
+// modeChangedSince báo liệu mode này khác lần ghi mode gần nhất trong history hay chưa.
+// Chưa từng có mode metadata nào -> coi như đã đổi, để turn đầu tiên vẫn được thông báo.
+func modeChangedSince(entries []HistoryEntry, mode agentv1.AgentMode) bool {
+	current, err := modeAlias(mode)
+	if err != nil {
+		return true
+	}
+	previous := lastRecordedModeAlias(entries)
+	return previous == "" || previous != current
 }
 
 // newAssistantTextEntry 构造 assistant 文本 entry。

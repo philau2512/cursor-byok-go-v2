@@ -230,7 +230,9 @@ func (engine *Engine) Compile(input CompileInput) (CompiledPrompt, error) {
 	if text := strings.TrimSpace(input.CurrentUserMessageText); text != "" {
 		userContent := fmt.Sprintf("<user_query>\n%s\n</user_query>", text)
 		if skillName, skillPath := detectInvokedSkill(text, input.RequestContext); skillName != "" {
-			userContent += fmt.Sprintf("\n\n<system_reminder>\nThe user explicitly invoked slash command /%s.\nYou MUST declare at the beginning of your response: ⚡ Using skill: %s\nYou MUST immediately call the Read tool on %q as your very first tool call to inspect and follow the skill instructions before taking any other action.\n</system_reminder>", skillName, skillName, skillPath)
+			// In đường dẫn thô trong ngoặc kép thay vì %q: %q escape mọi dấu \ thành \\, và từ khi
+			// catalog gom theo root thì dòng này là nguồn duy nhất model đọc để tìm file skill.
+			userContent += fmt.Sprintf("\n\n<system_reminder>\nThe user explicitly invoked slash command /%s.\nYou MUST declare at the beginning of your response: ⚡ Using skill: %s\nYou MUST immediately call the Read tool on \"%s\" as your very first tool call to inspect and follow the skill instructions before taking any other action.\n</system_reminder>", skillName, skillName, skillPath)
 		}
 		messages = append(messages, Message{
 			Role:    "user",
@@ -341,19 +343,27 @@ func buildMessagesFromRequestContextDeduplicated(requestContext *agentv1.Request
 	hydrateLocalMCPDescriptors(requestContext)
 
 	staticSections := buildRequestContextStaticSections(requestContext)
+	coreSections, catalogSections := partitionRequestContextStaticSections(staticSections)
 	staticContent := strings.TrimSpace(strings.Join(staticSections, "\n\n"))
 	realtimeSections := buildRequestContextRealtimeSections(requestContext)
 
+	// Thứ tự block: danh tính + rules -> dữ liệu nhiệm vụ của turn -> catalog năng lực.
+	// Trước đây catalog (<agent_skills> ~26K, <subagents> ~10K, <mcp_file_system> ~12K) nằm
+	// TRƯỚC <current_file_contents>, chèn ~50K "material tham chiếu" giữa ràng buộc và dữ liệu
+	// thật, làm loãng attention đúng chỗ model cần nhìn code. Dedup key vẫn tính trên TOÀN BỘ
+	// block static để hành vi "turn sau chỉ phát realtime" giữ nguyên -> prefix cache không đổi.
 	sections := make([]string, 0, len(staticSections)+len(realtimeSections))
-	if staticContent != "" {
-		if lastEmittedStatic == nil || *lastEmittedStatic != staticContent {
-			sections = append(sections, staticSections...)
-			if lastEmittedStatic != nil {
-				*lastEmittedStatic = staticContent
-			}
-		}
+	emitStatic := staticContent != "" && (lastEmittedStatic == nil || *lastEmittedStatic != staticContent)
+	if emitStatic {
+		sections = append(sections, coreSections...)
 	}
 	sections = append(sections, realtimeSections...)
+	if emitStatic {
+		sections = append(sections, catalogSections...)
+		if lastEmittedStatic != nil {
+			*lastEmittedStatic = staticContent
+		}
+	}
 	if len(sections) == 0 {
 		return nil
 	}
@@ -361,6 +371,43 @@ func buildMessagesFromRequestContextDeduplicated(requestContext *agentv1.Request
 		Role:    "user",
 		Content: strings.Join(sections, "\n\n"),
 	}}
+}
+
+// requestContextCapabilitySectionTags là các block tra cứu theo yêu cầu (catalog), không phải
+// ràng buộc hay dữ liệu nhiệm vụ -> được đẩy xuống cuối message.
+var requestContextCapabilitySectionTags = []string{
+	"<agent_skills>",
+	"<subagents>",
+	"<mcp_file_system>",
+	"<mcp_meta_tools>",
+}
+
+// partitionRequestContextStaticSections tách block static thành "danh tính/ràng buộc" và
+// "catalog năng lực" dựa trên tag mở đầu của từng section.
+func partitionRequestContextStaticSections(sections []string) ([]string, []string) {
+	core := make([]string, 0, len(sections))
+	catalog := make([]string, 0, 4)
+	for _, section := range sections {
+		trimmed := strings.TrimSpace(section)
+		if trimmed == "" {
+			continue
+		}
+		if isCapabilityCatalogSection(trimmed) {
+			catalog = append(catalog, section)
+			continue
+		}
+		core = append(core, section)
+	}
+	return core, catalog
+}
+
+func isCapabilityCatalogSection(section string) bool {
+	for _, tag := range requestContextCapabilitySectionTags {
+		if strings.HasPrefix(section, tag) {
+			return true
+		}
+	}
+	return false
 }
 
 func buildRequestContextStaticSections(requestContext *agentv1.RequestContext) []string {
@@ -500,10 +547,15 @@ func buildRequestContextAgentSkillsSection(requestContext *agentv1.RequestContex
 	}
 	lines := []string{
 		"<agent_skills>",
-		"When users ask you to perform tasks, check if any of the available skills below can help complete the task more effectively. Skills provide specialized capabilities and domain knowledge. To use a skill, read the skill file at the provided absolute path using the Read tool, then follow the instructions within. The '⚡ Using skill: <skill_name>' declaration and the mandatory first-action read apply ONLY to explicit slash-command invocations marked by a system reminder; a topic that merely resembles a skill is not an invocation. NEVER just announce or mention a skill without actually reading and following it. Only use skills listed below.",
+		"When users ask you to perform tasks, check if any of the available skills below can help complete the task more effectively. Skills provide specialized capabilities and domain knowledge. To use a skill, take its file path from the entry below - grouped entries give a directory once, so join it with the skill name and SKILL.md - then Read that file and follow the instructions within. The '⚡ Using skill: <skill_name>' declaration and the mandatory first-action read apply ONLY to explicit slash-command invocations marked by a system reminder; a topic that merely resembles a skill is not an invocation. NEVER just announce or mention a skill without actually reading and following it. Only use skills listed below.",
 		"",
-		`<available_skills description="Skills the agent can use. Use the Read tool with the provided absolute path to fetch full contents.">`,
+		`<available_skills description="Skills the agent can use. Use the Read tool with the skill file path shown by each entry to fetch full contents.">`,
 	}
+	type skillEntry struct {
+		fullPath    string
+		description string
+	}
+	var entries []skillEntry
 	seen := make(map[string]struct{}, len(requestContext.GetAgentSkills())+len(requestContext.GetSkillOptions().GetSkillDescriptors()))
 	appendSkill := func(fullPath string, description string) {
 		fullPath = strings.TrimSpace(fullPath)
@@ -515,7 +567,7 @@ func buildRequestContextAgentSkillsSection(requestContext *agentv1.RequestContex
 			return
 		}
 		seen[fullPath] = struct{}{}
-		lines = append(lines, fmt.Sprintf(`<agent_skill fullPath="%s">%s</agent_skill>`, fullPath, description))
+		entries = append(entries, skillEntry{fullPath: fullPath, description: description})
 	}
 	for _, skill := range requestContext.GetAgentSkills() {
 		if skill == nil {
@@ -529,11 +581,78 @@ func buildRequestContextAgentSkillsSection(requestContext *agentv1.RequestContex
 		}
 		appendSkill(descriptor.GetReadmeFilePath(), descriptor.GetDescription())
 	}
-	if len(lines) == 4 {
+	if len(entries) == 0 {
 		return ""
 	}
+
+	// Catalog vốn already lười (chỉ đường dẫn + mô tả, không nhét nguyên SKILL.md) nhưng mỗi mục
+	// lặp lại cả đường dẫn tuyệt đối: đo trên capture thật, 107 mục tốn 8.031 ký tự chỉ riêng cho
+	// đường dẫn mà 104/107 nằm dưới đúng MỘT root. Gom thành <skills_root dir=...> rồi liệt kê
+	// <name> thì model vẫn dựng lại đường dẫn được, bớt ~1.400 token mỗi request có block này.
+	// Thêm nữa các mục cũ ngăn bằng "\n\n": estimator tính mỗi newline một token, xuống dòng đơn
+	// là đủ đọc và tiết kiệm thêm ~107 token.
+	lines = append(lines, `Skills grouped inside a skills_root block live at that block dir plus <name>/SKILL.md: build the path from the group directory and the skill name before calling Read.`)
+
+	// Gom theo root theo thứ tự xuất hiện đầu tiên. Thứ tự phải tất định vì block này thuộc phần
+	// static: chỉ cần đổi thứ tự là nội dung đổi và cả blob static bị phát lại.
+	type skillGroup struct {
+		dir     string
+		entries []skillEntry
+	}
+	var groups []skillGroup
+	groupIndex := make(map[string]int)
+	var loose []skillEntry
+	for _, entry := range entries {
+		dir, _, ok := skillGroupParts(entry.fullPath)
+		if !ok {
+			loose = append(loose, entry)
+			continue
+		}
+		if index, found := groupIndex[dir]; found {
+			groups[index].entries = append(groups[index].entries, entry)
+			continue
+		}
+		groupIndex[dir] = len(groups)
+		groups = append(groups, skillGroup{dir: dir, entries: []skillEntry{entry}})
+	}
+
+	for _, group := range groups {
+		lines = append(lines, fmt.Sprintf(`<skills_root dir="%s">`, escapeRuleAttr(group.dir)))
+		for _, entry := range group.entries {
+			lines = append(lines, fmt.Sprintf(`<agent_skill name="%s">%s</agent_skill>`,
+				escapeRuleAttr(deriveSkillNameFromPath(entry.fullPath)), escapeSkillDescription(entry.description)))
+		}
+		lines = append(lines, "</skills_root>")
+	}
+	for _, entry := range loose {
+		lines = append(lines, fmt.Sprintf(`<agent_skill fullPath="%s">%s</agent_skill>`,
+			escapeRuleAttr(entry.fullPath), escapeSkillDescription(entry.description)))
+	}
+
 	lines = append(lines, "</available_skills>", "</agent_skills>")
-	return strings.Join(lines, "\n\n")
+	return strings.Join(lines, "\n")
+}
+
+// skillGroupParts tách "<root>" và "<name>" khỏi đường dẫn dạng <root>/<name>/SKILL.md.
+// Path không theo mẫu trả ok=false để giữ nguyên fullPath đầy đủ, không bắt model đoán.
+func skillGroupParts(fullPath string) (string, string, bool) {
+	clean := filepath.Clean(fullPath)
+	if !strings.EqualFold(filepath.Base(clean), "skill.md") {
+		return "", "", false
+	}
+	nameDir := filepath.Dir(clean)
+	dir := filepath.Dir(nameDir)
+	name := filepath.Base(nameDir)
+	if name == "" || name == "." || dir == nameDir {
+		return "", "", false
+	}
+	return filepath.ToSlash(dir), name, true
+}
+
+func escapeSkillDescription(description string) string {
+	// mô tả skill đọc từ frontmatter SKILL.md trong workspace: vào thân tag nên phải qua
+	// neutralizeRuleTags, nếu không một file SKILL.md có dòng "</agent_skill>" thêm được mục giả
+	return neutralizeRuleTags(strings.TrimSpace(strings.ReplaceAll(description, "\r", "")))
 }
 
 // deriveSkillNameFromPath 从技能文件绝对路径中推导技能名称标识符。
@@ -616,9 +735,12 @@ func buildRequestContextRulesSection(requestContext *agentv1.RequestContext) str
 	ruleLines := []string{
 		"<rules>",
 		"The rules section has a number of possible rules/memories/context that you should consider. In each subsection, we provide instructions about what information the subsection contains and how you should consider/follow the contents of the subsection.",
+		"A rule marked status=\"deferred\" is scoped to a path prefix and its full text is left out to save context: before reading, editing, or reviewing any file inside that scope, Read the given path and follow it. Outside that scope you may ignore it.",
 		"",
 		`<user_rules description="These are rules set by the user that you should follow if appropriate.">`,
 	}
+	used := 0
+	inlineCount, deferredCount := 0, 0
 	for _, rule := range requestContext.GetRules() {
 		if rule == nil {
 			continue
@@ -627,10 +749,164 @@ func buildRequestContextRulesSection(requestContext *agentv1.RequestContext) str
 		if content == "" {
 			continue
 		}
-		ruleLines = append(ruleLines, "<user_rule>"+content+"</user_rule>")
+		reason := ""
+		switch {
+		case shouldDeferScopedRule(rule):
+			reason = "scoped"
+		case used+len(content) > rulesInlineBudgetChars && strings.TrimSpace(rule.GetFullPath()) != "":
+			// vượt ngân sách vẫn phải có đường dẫn mới defer được; rule không đường dẫn thì giữ
+			// nguyên văn kể cả tốn, vì ẩn nó đi là xoá policy chứ không phải dời policy sang file
+			if len(rule.GetScopedTo()) == 0 && used < rulesInlineBudgetChars {
+				// rule toàn cục là policy áp dụng mọi turn: ẩn hẳn thì model mất chỉ dẫn sau dòng
+				// đầu. Thôi cắt giữ phần đầu trong ngân sách còn lại và dẫn đường dẫn đầy đủ.
+				reason = "truncate"
+			} else {
+				reason = "budget"
+			}
+		}
+		if reason == "truncate" {
+			remaining := rulesInlineBudgetChars - used
+			head := neutralizeRuleTags(truncateRunes(content, remaining))
+			if path := escapeRuleAttr(rule.GetFullPath()); path != "" {
+				head += fmt.Sprintf("\n[Rule text truncated at %d characters. Read %s for the complete rule.]", remaining, path)
+			}
+			used += len(head)
+			ruleLines = append(ruleLines, "<user_rule>"+head+"</user_rule>")
+			inlineCount++
+			continue
+		}
+		if reason != "" {
+			ruleLines = append(ruleLines, deferredRuleEntry(rule, reason))
+			deferredCount++
+			continue
+		}
+		used += len(content)
+		ruleLines = append(ruleLines, "<user_rule>"+neutralizeRuleTags(content)+"</user_rule>")
+		inlineCount++
+	}
+	if inlineCount == 0 && deferredCount == 0 {
+		return ""
 	}
 	ruleLines = append(ruleLines, "</user_rules>", "</rules>")
 	return strings.Join(ruleLines, "\n")
+}
+
+// ruleTagNames liệt kê tag cấu trúc mà buildRequestContextRulesSection /
+// buildRequestContextAgentSkillsSection tự phát.
+var ruleTagNames = []string{"user_rules", "user_rule", "rules", "agent_skills", "agent_skill", "skills_root"}
+
+// neutralizeRuleTags thay dấu '<' của tag cấu trúc bằng ký tự trơ '‹'. Nội dung rule và mô tả
+// skill đến từ file trong workspace nên không được phép tự đóng/mở tag, nếu không một dòng
+// "</user_rule>" sẽ tách khối static thành hai và chèn chỉ dẫn giả vào. Tên tag cụ thể mới bị
+// thay, markup hợp pháp như "<div>" hay "<template>" trong rule frontend giữ nguyên.
+func neutralizeRuleTags(content string) string {
+	if !strings.Contains(content, "<") {
+		return content
+	}
+	var builder strings.Builder
+	builder.Grow(len(content))
+	for i := 0; i < len(content); i++ {
+		if content[i] == '<' && opensRuleTag(content, i) {
+			builder.WriteString("‹")
+			continue
+		}
+		builder.WriteByte(content[i])
+	}
+	return builder.String()
+}
+
+// opensRuleTag kiểm tra tại pos có phải mở của một tag cấu trúc (hoa thường tuỳ ý, kể cả dạng
+// đóng "</name"). Sau tên tag phải là ký tự kết thúc tag thì mới khớp, để "<ruleset>" không bị
+// vạ lây.
+func opensRuleTag(content string, pos int) bool {
+	rest := pos + 1
+	if rest < len(content) && content[rest] == '/' {
+		rest++
+	}
+	for _, tag := range ruleTagNames {
+		if rest+len(tag) > len(content) || !strings.EqualFold(content[rest:rest+len(tag)], tag) {
+			continue
+		}
+		if rest+len(tag) == len(content) {
+			return true
+		}
+		switch content[rest+len(tag)] {
+		case '>', ' ', '\t', '\r', '\n', '"', '\'':
+			return true
+		}
+	}
+	return false
+}
+
+// rulesInlineBudgetChars là ngân sách tối đa cho rule nguyên văn trong một request.
+// Trước đây không có trần nào: capture thật cho thấy 11 rule của một workspace nhiều subfolder
+// thành 33.878 ký tự (~9.100 token) nằm ở đầu history vĩnh viễn, dù task không đụng tới mấy
+// thư mục đó.
+const rulesInlineBudgetChars = 20000
+
+// shouldDeferScopedRule trả true khi rule tự giới hạn phạm vi và không đánh dấu luôn áp dụng.
+// Rule không có đường dẫn thì luôn inline: defer một thứ không Read được sẽ xoá sạch chỉ dẫn
+// sau dòng đầu, tức đổi tiết kiệm lấy mất policy.
+func shouldDeferScopedRule(rule *agentv1.CursorRule) bool {
+	if rule == nil || rule.GetIsRequired() {
+		return false
+	}
+	if strings.TrimSpace(rule.GetFullPath()) == "" {
+		return false
+	}
+	return len(rule.GetScopedTo()) > 0
+}
+
+// deferredRuleEntry viết một mục chỉ mục gọn cho rule bị defer, vẫn đủ để model tự Read.
+// Mọi text lấy từ file (đường dẫn, scope, tóm tắt) đều nằm trong attribute đã escape; thân tag
+// chỉ chứa câu hướng dẫn hằng số của ta. Nếu để nội dung rule vào thân tag thì một file trong
+// workspace có dòng "</user_rule>" sẽ đóng tag sớm và bơm chỉ dẫn giả vào khối static.
+func deferredRuleEntry(rule *agentv1.CursorRule, reason string) string {
+	path := escapeRuleAttr(rule.GetFullPath())
+	scope := escapeRuleAttr(strings.Join(rule.GetScopedTo(), ", "))
+	if scope == "" {
+		scope = "(no declared scope)"
+	}
+	attrs := fmt.Sprintf(`path="%s" scope="%s" status="deferred"`, path, scope)
+	if summary := truncateRunes(escapeRuleAttr(firstNonEmptyLine(rule.GetContent())), 160); summary != "" {
+		attrs += fmt.Sprintf(` summary="%s"`, summary)
+	}
+	if reason == "budget" {
+		attrs += ` reason="rules budget exceeded"`
+		return fmt.Sprintf(`<user_rule %s>
+The rules section is over its context budget, so this rule's text is not inlined. Read the path in the attributes above before relying on it inside the listed scope.</user_rule>`, attrs)
+	}
+	return fmt.Sprintf(`<user_rule %s>
+This rule applies only inside the scope above. Read the exact path in the attributes above before reading, editing or reviewing any file in that scope, then follow it; outside that scope it can be ignored.</user_rule>`, attrs)
+}
+
+// escapeRuleAttr làm sạch chuỗi đưa vào attribute: ngoài nháy kép và xuống dòng, dấu nhọn cũng
+// phải thay, vì value nằm giữa cặp nháy kép vẫn đóng được tag nếu chứa ">".
+func escapeRuleAttr(value string) string {
+	value = strings.TrimSpace(value)
+	value = strings.ReplaceAll(value, "\"", "'")
+	value = strings.ReplaceAll(value, "<", "‹")
+	value = strings.ReplaceAll(value, ">", "›")
+	value = strings.ReplaceAll(value, "\r", " ")
+	value = strings.ReplaceAll(value, "\n", " ")
+	return value
+}
+
+func firstNonEmptyLine(text string) string {
+	for _, line := range strings.Split(strings.TrimSpace(text), "\n") {
+		if trimmed := strings.TrimSpace(strings.TrimLeft(line, "# ")); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func truncateRunes(value string, limit int) string {
+	runes := []rune(value)
+	if len(runes) <= limit {
+		return value
+	}
+	return strings.TrimSpace(string(runes[:limit])) + "..."
 }
 
 // buildRequestContextMCPFileSystemSection 构造 <mcp_file_system> 片段。
@@ -1144,6 +1420,11 @@ func mapPromptMode(mode agentv1.AgentMode) (promptassets.Mode, error) {
 
 // sanitizePromptAsset 去除资产文件中的文档性标题，只保留真实 prompt 文本。
 func sanitizePromptAsset(text string, modelName string) string {
+	// Normal hoá CRLF -> LF trước khi filter: asset prompt đang lưu ở CRLF nên \r lọt nguyên
+	// vào system prompt (đo được 105 ký tự \r trong snapshot). Byte thừa = cache key khác đi
+	// một cách im lặng, và model cũng không cần chúng.
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
 	lines := strings.Split(text, "\n")
 	filtered := make([]string, 0, len(lines))
 	for _, line := range lines {

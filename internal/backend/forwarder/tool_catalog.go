@@ -228,6 +228,59 @@ var childConversationDisallowedAgentToolNames = map[string]struct{}{
 	"AskQuestion": {},
 }
 
+// subagentExploreToolNames: worker đọc/tìm. Không đưa "Ls" dù bridge có openLs, vì tool đó
+// vắng mặt trong mọi prompt/modes/*.json nên model chưa từng thấy nó; Glob đã đủ để liệt kê file.
+var subagentExploreToolNames = map[string]struct{}{
+	"Glob":         {},
+	"Grep":         {},
+	"Read":         {},
+	"ReadLints":    {},
+	"SearchMemory": {},
+}
+
+// subagentShellToolNames cho worker chuyên lệnh: cần shell + đọc kết quả, không cần sửa file.
+var subagentShellToolNames = map[string]struct{}{
+	"Shell":                {},
+	"AwaitShell":           {},
+	"WriteShellStdin":      {},
+	"ForceBackgroundShell": {},
+	"Glob":                 {},
+	"Grep":                 {},
+	"Read":                 {},
+	"ReadLints":            {},
+}
+
+// subagentToolNamesByType thu gọn catalog theo loại worker, thay vì phát cho mọi subagent
+// nguyên catalog agent (23 tool, ~35KB). Subagent chạy trong context cô lập và lạnh nên khai
+// báo tool không thể cache từ conversation cha; mỗi tool thừa là chi phí thật trên mọi request
+// của worker. Tham chiếu: Trae cấp 6 tool cho explorer của nó (Skill/Glob/LS/Grep/Read/TodoWrite).
+//
+// Loại nào không có ở đây (generalPurpose, custom) giữ nguyên hành vi cũ: agent set trừ
+// AskQuestion. Thêm loại mới chỉ cần một map ở đây vì Load() và dispatch gate cùng đi qua
+// isToolAllowedInMode.
+var subagentToolNamesByType = map[string]map[string]struct{}{
+	"explore": subagentExploreToolNames,
+	"shell":   subagentShellToolNames,
+}
+
+// subagentToolNamesForType chuẩn hoá tên loại worker (client/Model có thể gửi "Explorer",
+// "Explore", "explorer") rồi tra bảng. nil nghĩa là không thu gọn.
+func subagentToolNamesForType(subagentTypeName string) map[string]struct{} {
+	normalized := strings.ToLower(strings.TrimSpace(subagentTypeName))
+	if normalized == "" {
+		return nil
+	}
+	if names, ok := subagentToolNamesByType[normalized]; ok {
+		return names
+	}
+	if trimmed, ok := strings.CutSuffix(normalized, "r"); ok {
+		if names, found := subagentToolNamesByType[trimmed]; found {
+			return names
+		}
+	}
+	return nil
+}
+
 func supportedToolNamesForMode(mode agentv1.AgentMode) map[string]struct{} {
 	switch normalizeMode(mode) {
 	case agentv1.AgentMode_AGENT_MODE_AGENT:
@@ -272,6 +325,11 @@ func isToolAllowedInMode(mode agentv1.AgentMode, subagentTypeName string, toolNa
 	if isChildConversationSubagentTypeName(subagentTypeName) {
 		if _, disallowed := childConversationDisallowedAgentToolNames[trimmedToolName]; disallowed {
 			return false
+		}
+		// Worker có scope riêng theo loại thì dùng scope đó; không có thì mới fallback agent set.
+		if scoped := subagentToolNamesForType(subagentTypeName); scoped != nil {
+			_, ok := scoped[trimmedToolName]
+			return ok
 		}
 		_, ok := agentModeToolNames[trimmedToolName]
 		return ok
@@ -339,6 +397,12 @@ func extractToolName(raw json.RawMessage) (string, error) {
 
 // sanitizePromptAsset 去掉资产文件中的说明性标题，只保留真正的 prompt 文本。
 func sanitizePromptAsset(text string, modelName string) string {
+	// Chuẩn hoá line ending về LF: asset prompt trong repo đang lưu CRLF, và mỗi ký tự \r
+	// lọt vào system prompt là một byte khác trong cache key -> prefix cache có thể miss mà
+	// không có dấu hiệu nào. Normal hoá ở đây khiến request bất biến bất kể máy checkout với
+	// core.autocrlf thế nào.
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
 	lines := strings.Split(text, "\n")
 	filtered := make([]string, 0, len(lines))
 	for _, line := range lines {
