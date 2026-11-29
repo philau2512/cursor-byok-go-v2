@@ -8,6 +8,7 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 
 	"cursor/gen/agentv1"
+	modeladapter "cursor/internal/backend/agent/model"
 )
 
 func TestPruneToolResultToolCallJSONStripsFullFileContents(t *testing.T) {
@@ -652,7 +653,14 @@ func TestLimitProjectedToolResultReplayCapsReadAndPatchEditAtSourceLimits(t *tes
 	}
 }
 
-func TestProjectPromptReplayPrunesByToolCallDistanceAtTurnBoundaryAndStaysStableWithinTurn(t *testing.T) {
+// TestProjectPromptReplayKeepsPreviousTurnResultsAndDecaysByTurnAge là hợp đồng phân rã mới:
+// chỉ TUỔI THEO TURN quyết định stub, không quyết theo số lượng result đã đóng.
+//
+// Lý do đổi: luật cũ dùng `turnDistance >= N || toolCallDistance >= M`, mà toolCallDistance là
+// hạng của entry trong tập result lịch sử, nên một turn dài tự xoá chính mình ngay khi turn kế
+// bắt đầu. Đo trên conversation thật 6026ab9f: request đầu turn 2 mất 63.823 token bằng chứng của
+// turn 1, cache hit rơi từ 98,2% xuống 29,3%.
+func TestProjectPromptReplayKeepsPreviousTurnResultsAndDecaysByTurnAge(t *testing.T) {
 	entries := make([]HistoryEntry, 0, 24)
 	seq := int64(1)
 	for i := 0; i < 10; i++ {
@@ -683,27 +691,48 @@ func TestProjectPromptReplayPrunesByToolCallDistanceAtTurnBoundaryAndStaysStable
 		)
 		seq += 2
 	}
-
-	// Turn 2 starts (NextTurnSeq = 3 -> currentTurnSeq = 2).
-	// Turn 1 had 10 tool_results: index 0 (Shell, dist=9 >= 6) and index 1 (Read, dist=8 >= 8) should be pruned,
-	// while index 2..9 (Read, dist=7..0 < 8) should be preserved!
-	convTurn2 := &ConversationFile{
-		NextTurnSeq: 3,
-		Entries:     append([]HistoryEntry(nil), entries...),
-	}
 	projector := NewHistoryProjector()
+
+	assertAllVerbatim := func(messages []modeladapter.Message, label string) {
+		for index, message := range messages {
+			if strings.Contains(message.Content, "truncated to save context") ||
+				strings.Contains(message.Content, "omitted to save context") {
+				t.Fatalf("%s: result đã bị stub tại index %d: %s", label, index, message.Content)
+			}
+		}
+	}
+
+	// Biên turn: turn 2 vừa bắt đầu (NextTurnSeq=3 -> currentTurnSeq=2, turnDistance=1).
+	// 10 result của turn 1 phải còn nguyên văn — đây chính là cái bị mất ở production.
+	convTurn2 := &ConversationFile{NextTurnSeq: 3, Entries: append([]HistoryEntry(nil), entries...)}
 	msgsBefore, err := projector.ProjectPromptReplay(convTurn2)
 	if err != nil {
 		t.Fatalf("ProjectPromptReplay() error = %v", err)
 	}
-	if !strings.Contains(msgsBefore[1].Content, "Previous shell output") {
-		t.Fatalf("expected oldest Shell (dist=9) to be pruned at Turn 2, got: %s", msgsBefore[1].Content)
+	assertAllVerbatim(msgsBefore, "turn 2 (turnDistance=1)")
+
+	// Chưa tới ngưỡng 4 turn thì vẫn nguyên văn.
+	convTurn4 := &ConversationFile{NextTurnSeq: 5, Entries: append([]HistoryEntry(nil), entries...)}
+	msgsTurn4, err := projector.ProjectPromptReplay(convTurn4)
+	if err != nil {
+		t.Fatalf("ProjectPromptReplay() turn 4 error = %v", err)
 	}
-	if !strings.Contains(msgsBefore[3].Content, `Previous Read of "file_b.go" truncated`) {
-		t.Fatalf("expected Read at dist=8 to be pruned at Turn 2, got: %s", msgsBefore[3].Content)
+	assertAllVerbatim(msgsTurn4, "turn 4 (turnDistance=3)")
+
+	// Đủ 4 turn thì Shell và Read mới phân rã.
+	convTurn5 := &ConversationFile{NextTurnSeq: 6, Entries: append([]HistoryEntry(nil), entries...)}
+	msgsTurn5, err := projector.ProjectPromptReplay(convTurn5)
+	if err != nil {
+		t.Fatalf("ProjectPromptReplay() turn 5 error = %v", err)
 	}
-	if strings.Contains(msgsBefore[5].Content, "truncated to save context") {
-		t.Fatalf("expected Read at dist=7 to be preserved at Turn 2, got: %s", msgsBefore[5].Content)
+	if len(msgsTurn5) < 4 {
+		t.Fatalf("cần ít nhất 4 message để kiểm stub, nhận %d", len(msgsTurn5))
+	}
+	if !strings.Contains(msgsTurn5[1].Content, "Previous shell output") {
+		t.Fatalf("Shell ở turnDistance=4 phải stub, nhận: %s", msgsTurn5[1].Content)
+	}
+	if !strings.Contains(msgsTurn5[3].Content, `Previous Read of "file_b.go"`) {
+		t.Fatalf("Read ở turnDistance=4 phải stub, nhận: %s", msgsTurn5[3].Content)
 	}
 
 	// Adding new tool calls inside Turn 2 must NOT mutate Turn 1's projected prefix (prefix-cache stability).

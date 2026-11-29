@@ -80,15 +80,14 @@ func (projector *HistoryProjector) ProjectPromptReplay(conversation *Conversatio
 	}
 	entries := replayablePromptProjectionEntries(conversation.Entries)
 	pruneScope := replayPruneScope{
-		toolCallDistances: computeHistoricalToolResultDistances(conversation, entries),
-		protectedPaths:    computeHistoricalProtectedToolPaths(conversation, entries),
+		protectedPaths: computeHistoricalProtectedToolPaths(conversation, entries),
 	}
 	messages := make([]modeladapter.Message, 0, len(entries)*2)
 	seenToolCalls := make(map[string]struct{})
 	openToolCalls := make(map[string]struct{})
 	toolCallMessageIndexes := make(map[string]int)
 	var lastEmittedStaticRequestContext string
-	for entryIndex, entry := range entries {
+	for _, entry := range entries {
 		switch strings.TrimSpace(entry.Kind) {
 		case "model_message":
 			var payload modelMessageEntryPayload
@@ -227,7 +226,7 @@ func (projector *HistoryProjector) ProjectPromptReplay(conversation *Conversatio
 						contentToTest = replayMessage.Content
 					}
 				}
-				if prunedText, pruned := historicalToolResultPruneStub(conversation, entry, entryIndex, pruneScope, toolName, contentToTest, payload.Arguments); pruned {
+				if prunedText, pruned := historicalToolResultPruneStub(conversation, entry, pruneScope, toolName, contentToTest, payload.Arguments); pruned {
 					messages = append(messages, modeladapter.Message{
 						Role:       "tool",
 						Name:       toolName,
@@ -275,7 +274,7 @@ func (projector *HistoryProjector) ProjectPromptReplay(conversation *Conversatio
 				for _, replay := range replayMessages {
 					if strings.TrimSpace(replay.Role) == "tool" {
 						toolName := firstNonEmpty(strings.TrimSpace(replay.Name), strings.TrimSpace(payload.ToolName))
-						if prunedText, pruned := historicalToolResultPruneStub(conversation, entry, entryIndex, pruneScope, toolName, replay.Content, payload.Arguments); pruned {
+						if prunedText, pruned := historicalToolResultPruneStub(conversation, entry, pruneScope, toolName, replay.Content, payload.Arguments); pruned {
 							replay.Content = prunedText
 						} else {
 							replay.Content = limitProjectedToolResultReplayWithOptions(toolName, replay.Content, payload.ResultText, true, historicalToolResult, false)
@@ -300,7 +299,7 @@ func (projector *HistoryProjector) ProjectPromptReplay(conversation *Conversatio
 				effectiveArguments = "{}"
 			}
 			toolContent := limitProjectedToolResultReplayWithOptions(payload.ToolName, payload.ResultText, "", false, historicalToolResult, false)
-			if prunedText, pruned := historicalToolResultPruneStub(conversation, entry, entryIndex, pruneScope, payload.ToolName, payload.ResultText, payload.Arguments); pruned {
+			if prunedText, pruned := historicalToolResultPruneStub(conversation, entry, pruneScope, payload.ToolName, payload.ResultText, payload.Arguments); pruned {
 				toolContent = prunedText
 			}
 			messages = append(messages,
@@ -571,42 +570,13 @@ func isHistoricalReplayToolResultDistance(conversation *ConversationFile, entry 
 	return currentTurnSeq > 0 && (currentTurnSeq-entry.TurnSeq) >= threshold
 }
 
-// computeHistoricalToolResultDistances tính khoảng cách theo số lượng tool_result đã hoàn tất
-// trước ranh giới turn hiện tại (entry.TurnSeq < currentTurnSeq). Vì chỉ đếm các turn đã đóng,
-// khoảng cách này bất biến trong suốt mọi provider pass của turn hiện tại -> giữ nguyên prefix cache.
-func computeHistoricalToolResultDistances(conversation *ConversationFile, entries []HistoryEntry) map[int]int64 {
-	if conversation == nil || len(entries) == 0 {
-		return nil
-	}
-	currentTurnSeq := conversation.NextTurnSeq - 1
-	if currentTurnSeq <= 0 {
-		return nil
-	}
-	historicalIndexes := make([]int, 0, len(entries)/2)
-	for index, entry := range entries {
-		if strings.TrimSpace(entry.Kind) != "tool_result" {
-			continue
-		}
-		if entry.TurnSeq > 0 && entry.TurnSeq < currentTurnSeq {
-			historicalIndexes = append(historicalIndexes, index)
-		}
-	}
-	if len(historicalIndexes) == 0 {
-		return nil
-	}
-	distances := make(map[int]int64, len(historicalIndexes))
-	total := len(historicalIndexes)
-	for pos, entryIndex := range historicalIndexes {
-		distances[entryIndex] = int64(total - 1 - pos)
-	}
-	return distances
-}
-
-// replayPruneScope gom hai dẫn xuất của history mà quyết định prune cần: khoảng cách theo
-// số tool_result đã đóng, và tập path thuộc "vòng tác vụ".
+// replayPruneScope gom dẫn xuất của history mà quyết định prune cần: tập path thuộc "vòng tác vụ".
+// Đã bỏ khoảng cách theo SỐ tool_result: nó đếm hạng của entry trong tập lịch sử, nên một turn
+// dài tự xoá chính mình ngay khi turn kế bắt đầu — mọi result trừ khoảng 6-8 result cuối bị stub
+// trong cùng một request. Trên conversation 6026ab9f, request đầu turn 2 mất 63.823 token bằng
+// chứng của turn 1 và cache hit rơi từ 98,2% xuống 29,3% vì prefix bị viết lại.
 type replayPruneScope struct {
-	toolCallDistances map[int]int64
-	protectedPaths    []protectedToolPath
+	protectedPaths []protectedToolPath
 }
 
 type protectedToolPath struct {
@@ -1047,14 +1017,11 @@ func extractEditedPathFromResult(resultText string) string {
 }
 
 const (
-	skillReadPruneTurnDistance     = 2
-	skillReadPruneToolCallDistance = 4
-	// taskFilePrune* là ngưỡng dành cho file nằm trong vòng làm việc (được attach hoặc được
-	// edit). File khám phá vẫn prune ở 4 turn / 8 tool result; file nhiệm vụ sống tới 12 turn /
-	// 24 tool result: đủ để model không mù code giữa một refactor, nhưng vẫn phân rã để session
-	// dài không giữ vĩnh viễn.
-	taskFilePruneTurnDistance     = 12
-	taskFilePruneToolCallDistance = 24
+	skillReadPruneTurnDistance = 2
+	// taskFilePruneTurnDistance là ngưỡng dành cho file nằm trong vòng làm việc (được attach
+	// hoặc được edit). File khám phá prune ở 4 turn; file nhiệm vụ sống tới 12 turn: đủ để model
+	// không mù code giữa một refactor, nhưng vẫn phân rã để session dài không giữ vĩnh viễn.
+	taskFilePruneTurnDistance = 12
 	// taskFileProtectionTurnSpan: lần chạm path phải xảy ra không xa hơn span này tính tới turn
 	// của entry đang xét. Không có nó thì một file attach ở turn 1 sẽ được coi là "đang làm
 	// việc" cho tới hết session.
@@ -1080,12 +1047,11 @@ func isSkillInstructionRead(entryPath string, content string) bool {
 	return strings.Contains(content, "name: ak-")
 }
 
-func historicalToolResultPruneStub(conversation *ConversationFile, entry HistoryEntry, entryIndex int, scope replayPruneScope, toolName string, contentToTest string, arguments string) (string, bool) {
-	if conversation == nil || entry.TurnSeq <= 0 || len(scope.toolCallDistances) == 0 {
-		return "", false
-	}
-	toolCallDistance, ok := scope.toolCallDistances[entryIndex]
-	if !ok {
+// historicalToolResultPruneStub quyết định một tool_result đã đóng được thay bằng stub chưa.
+// Chỉ xét TUỔI THEO TURN (turnDistance), không xét số lượng result đã đóng: result của turn
+// liền trước phải còn nguyên văn để model không quên việc vừa làm.
+func historicalToolResultPruneStub(conversation *ConversationFile, entry HistoryEntry, scope replayPruneScope, toolName string, contentToTest string, arguments string) (string, bool) {
+	if conversation == nil || entry.TurnSeq <= 0 {
 		return "", false
 	}
 	currentTurnSeq := conversation.NextTurnSeq - 1
@@ -1108,22 +1074,20 @@ func historicalToolResultPruneStub(conversation *ConversationFile, entry History
 	// việc model "không còn nhìn thấy code" giữa refactor (snapshot cũ stub file mục tiêu tới
 	// 4 lần), đồng thời vẫn đảm bảo history phân rã khi task đã qua.
 	turnThreshold := int64(4)
-	toolCallThreshold := int64(8)
 	if entryPath != "" && scope.isTaskFilePath(entryPath, entry.TurnSeq) {
 		turnThreshold = taskFilePruneTurnDistance
-		toolCallThreshold = taskFilePruneToolCallDistance
 	}
 	switch {
 	case strings.EqualFold(trimmedTool, "Grep"):
-		if turnDistance >= 2 || toolCallDistance >= 4 {
+		if turnDistance >= 2 {
 			return "[Previous grep output truncated to save context]", true
 		}
 	case strings.EqualFold(trimmedTool, "Glob"):
-		if turnDistance >= 2 || toolCallDistance >= 4 {
+		if turnDistance >= 2 {
 			return "[Previous glob output truncated to save context]", true
 		}
 	case strings.EqualFold(trimmedTool, "Shell"):
-		if turnDistance >= 4 || toolCallDistance >= 6 {
+		if turnDistance >= 4 {
 			cmd := extractShellCommandFromArgs(arguments)
 			if len(cmd) > 60 {
 				cmd = cmd[:60] + "..."
@@ -1134,7 +1098,7 @@ func historicalToolResultPruneStub(conversation *ConversationFile, entry History
 			return "[Previous shell output truncated to save context]", true
 		}
 	case strings.EqualFold(trimmedTool, "Ls") || strings.EqualFold(trimmedTool, "DirectoryList"):
-		if turnDistance >= 4 || toolCallDistance >= 6 {
+		if turnDistance >= 4 {
 			return "[Previous directory listing truncated to save context]", true
 		}
 	case strings.EqualFold(trimmedTool, "Read"):
@@ -1142,23 +1106,23 @@ func historicalToolResultPruneStub(conversation *ConversationFile, entry History
 			return "", false
 		}
 		if isSkillInstructionRead(entryPath, contentToTest) {
-			if turnDistance >= skillReadPruneTurnDistance || toolCallDistance >= skillReadPruneToolCallDistance {
+			if turnDistance >= skillReadPruneTurnDistance {
 				return "[Previous skill instructions omitted to save context]", true
 			}
 			return "", false
 		}
-		if turnDistance >= turnThreshold || toolCallDistance >= toolCallThreshold {
+		if turnDistance >= turnThreshold {
 			if entryPath != "" {
 				return fmt.Sprintf("[Previous Read of %q truncated to save context; re-read if needed]", entryPath), true
 			}
 			return "[Previous Read output truncated to save context; re-read if needed]", true
 		}
 	case trimmedTool == "CallMcpTool" || trimmedTool == "FetchMcpResource" || trimmedTool == "ListMcpResources" || trimmedTool == "WebFetch" || trimmedTool == "WebSearch":
-		if turnDistance >= 4 || toolCallDistance >= 8 {
+		if turnDistance >= 4 {
 			return fmt.Sprintf("[Previous %s output truncated to save context]", trimmedTool), true
 		}
 	case isEditToolReplayName(trimmedTool):
-		if turnDistance >= turnThreshold || toolCallDistance >= toolCallThreshold {
+		if turnDistance >= turnThreshold {
 			if entryPath != "" {
 				return fmt.Sprintf("[Previous %s diff for %q truncated to save context]", trimmedTool, entryPath), true
 			}
