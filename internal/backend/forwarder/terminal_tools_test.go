@@ -268,3 +268,94 @@ BUILD SUCCESSFUL in 38s
 		t.Fatalf("result.Stdout = %q, want containing build output", result.Stdout)
 	}
 }
+
+// deadProcessPID trả về một PID mà processExists chắc chắn báo đã chết trên cả
+// Windows lẫn Unix (PID ngoài mọi dải cấp phát thực tế).
+const deadProcessPID = uint32(0x7FFFFFFF)
+
+func TestAwaitShellDetectsCompletionViaProcessLiveness(t *testing.T) {
+	service, stream, _ := testShellRecoveryFixture(t, "opened")
+	pid := deadProcessPID
+	stream.mu.Lock()
+	stream.BackgroundShells["77"] = &BackgroundShellState{
+		ShellID:      "77",
+		Status:       backgroundShellStatusRunning,
+		PID:          &pid,
+		StdoutBuffer: "BUILD SUCCESSFUL in 31s\n",
+		CreatedAt:    time.Now().UTC().Add(-31 * time.Second),
+	}
+	stream.mu.Unlock()
+
+	started := time.Now()
+	result := service.awaitShellSnapshot(stream, awaitShellArgs{ShellID: "77", BlockUntilMS: int64Pointer(30000)})
+	elapsed := time.Since(started)
+	if result.Status != backgroundShellStatusCompleted {
+		t.Fatalf("result.Status = %q, want %q via process liveness", result.Status, backgroundShellStatusCompleted)
+	}
+	if result.TimedOut {
+		t.Fatalf("result.TimedOut = true, want early completion (elapsed %s)", elapsed)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("AwaitShell waited %s though the process is already dead, want immediate return", elapsed)
+	}
+}
+
+func TestAwaitShellUsesPerShellTerminalsFolderWhenStreamFolderCleared(t *testing.T) {
+	tempDir := t.TempDir()
+	terminalContent := "---\npid: 28948\nstatus: succeeded\nexit_code: 0\n---\nBUILD SUCCESSFUL in 31s\n"
+	if err := os.WriteFile(filepath.Join(tempDir, "88.txt"), []byte(terminalContent), 0o644); err != nil {
+		t.Fatalf("failed to write mock terminal file: %v", err)
+	}
+	service, stream, _ := testShellRecoveryFixture(t, "opened")
+	stream.mu.Lock()
+	// stream.TerminalsFolder bị request sau xóa trống, nhưng shell vẫn nhớ folder.
+	stream.TerminalsFolder = ""
+	stream.BackgroundShells["88"] = &BackgroundShellState{
+		ShellID:         "88",
+		Status:          backgroundShellStatusRunning,
+		TerminalsFolder: tempDir,
+		CreatedAt:       time.Now().UTC().Add(-time.Second),
+	}
+	stream.mu.Unlock()
+
+	result := service.awaitShellSnapshot(stream, awaitShellArgs{ShellID: "88", BlockUntilMS: int64Pointer(30000)})
+	if result.Status != backgroundShellStatusCompleted {
+		t.Fatalf("result.Status = %q, want %q via per-shell terminals folder", result.Status, backgroundShellStatusCompleted)
+	}
+	if result.TimedOut {
+		t.Fatal("result.TimedOut = true, want false (file fallback must still work)")
+	}
+}
+
+func TestAwaitShellBlockingLoopReturnsFullOutputWithoutFragmentation(t *testing.T) {
+	service, stream, _ := testShellRecoveryFixture(t, "opened")
+	stream.mu.Lock()
+	stream.BackgroundShells["99"] = &BackgroundShellState{
+		ShellID:      "99",
+		Status:       backgroundShellStatusRunning,
+		StdoutBuffer: "line-a\nline-b\n",
+		CreatedAt:    time.Now().UTC().Add(-time.Second),
+	}
+	stream.mu.Unlock()
+
+	// Shell vẫn running cho tới hạn: kết quả phải chứa TOÀN BỘ output tích lũy,
+	// không bị các vòng peek trung gian "ăn" mất offset.
+	result := service.awaitShellSnapshot(stream, awaitShellArgs{ShellID: "99", BlockUntilMS: int64Pointer(10)})
+	if !result.TimedOut {
+		t.Fatal("result.TimedOut = false, want true for a still-running shell")
+	}
+	if result.Stdout != "line-a\nline-b\n" {
+		t.Fatalf("result.Stdout = %q, want full accumulated output", result.Stdout)
+	}
+
+	// Lần gọi sau chỉ nhận phần mới, xác nhận offset được commit đúng một lần.
+	stream.mu.Lock()
+	state := stream.BackgroundShells["99"]
+	state.StdoutBuffer += "line-c\n"
+	stream.mu.Unlock()
+
+	second := service.awaitShellSnapshot(stream, awaitShellArgs{ShellID: "99", BlockUntilMS: int64Pointer(0)})
+	if second.Stdout != "line-c\n" {
+		t.Fatalf("second.Stdout = %q, want only new output", second.Stdout)
+	}
+}

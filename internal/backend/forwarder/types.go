@@ -243,6 +243,10 @@ type BackgroundShellState struct {
 	Command            string
 	WorkingDirectory   string
 	PID                *uint32
+	// TerminalsFolder ghi lại thư mục terminal mà shell này thuộc về, để đường
+	// đọc file fallback vẫn dùng được khi stream.TerminalsFolder bị request sau
+	// đó ghi đè thành rỗng.
+	TerminalsFolder    string
 	OriginalToolCallID string
 	OriginalExecID     string
 	OriginalMessageID  uint32

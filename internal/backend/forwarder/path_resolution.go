@@ -32,7 +32,12 @@ func updateStreamRequestContextData(stream *ActiveStream, requestContext *agentv
 
 	stream.mu.Lock()
 	stream.WorkspacePaths = workspacePaths
-	stream.TerminalsFolder = terminalsFolder
+	// Không wipe TerminalsFolder bằng giá trị rỗng: nhiều request context (metadata
+	// không kèm env) gửi terminals_folder trống, nếu ghi đè sẽ tắt âm thầm đường
+	// đọc file fallback của AwaitShell và khiến nó chờ mãi dù lệnh đã xong.
+	if terminalsFolder != "" {
+		stream.TerminalsFolder = terminalsFolder
+	}
 	stream.RequestFileContents = fileContents
 	stream.UpdatedAt = time.Now().UTC()
 	stream.mu.Unlock()

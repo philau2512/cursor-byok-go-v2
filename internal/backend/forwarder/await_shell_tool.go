@@ -145,18 +145,63 @@ func (service *Service) awaitShellSnapshot(stream *ActiveStream, args awaitShell
 
 	deadline := time.Now().Add(time.Duration(blockUntilMS) * time.Millisecond)
 	for {
-		result := service.awaitShellSnapshotOnce(stream, args)
-		if result.ShellID == "" || result.Status == "error" || result.Status == backgroundShellStatusUnknown || result.Matched || isBackgroundShellTerminalStatus(result.Status) {
-			return result
+		// Peek không tiến offset đọc output, nên output chỉ được "nhận" một lần ở
+		// kết quả cuối. Trước đây mỗi vòng poll gọi snapshotOnce và commit offset,
+		// khiến model chỉ nhận được đúng đoạn tail 50ms cuối thay vì toàn bộ output.
+		peek := service.awaitShellPeek(stream, args)
+		if peek.ShellID == "" || peek.Status == "error" || peek.Status == backgroundShellStatusUnknown || peek.Matched || isBackgroundShellTerminalStatus(peek.Status) {
+			return service.awaitShellSnapshotOnce(stream, args)
 		}
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
+			result := service.awaitShellSnapshotOnce(stream, args)
 			result.TimedOut = true
 			return result
 		}
 		interval := min(50*time.Millisecond, remaining)
 		time.Sleep(interval)
 	}
+}
+
+type awaitShellPeekResult struct {
+	ShellID string
+	Status  string
+	Matched bool
+}
+
+// awaitShellPeek đọc trạng thái shell hiện tại mà không tiến offset output, đồng
+// thời dùng PID-level liveness làm tín hiệu hoàn thành thứ ba, độc lập với event
+// stream (vốn bị bỏ đói khi actor đang block ở vòng chờ này) và với file terminal.
+func (service *Service) awaitShellPeek(stream *ActiveStream, args awaitShellArgs) awaitShellPeekResult {
+	shellID := strings.TrimSpace(args.ShellID)
+	if shellID == "" {
+		return awaitShellPeekResult{Status: "waited"}
+	}
+	service.refreshBackgroundShellFromTerminalFile(stream, shellID)
+
+	stream.mu.Lock()
+	state := stream.BackgroundShells[shellID]
+	if state == nil {
+		stream.mu.Unlock()
+		return awaitShellPeekResult{ShellID: shellID, Status: backgroundShellStatusUnknown}
+	}
+	status := strings.TrimSpace(state.Status)
+	if status == "" {
+		status = backgroundShellStatusUnknown
+	}
+	if !isBackgroundShellTerminalStatus(status) && state.PID != nil && *state.PID != 0 && !processExists(int(*state.PID)) {
+		state.Status = backgroundShellStatusCompleted
+		if state.CompletedAt.IsZero() {
+			state.CompletedAt = time.Now().UTC()
+		}
+		state.LastActivityAt = state.CompletedAt
+		status = backgroundShellStatusCompleted
+	}
+	combinedOutput := state.StdoutBuffer + "\n" + state.StderrBuffer
+	stream.mu.Unlock()
+
+	matched, _, _ := awaitShellPatternMatched(args.Pattern, combinedOutput)
+	return awaitShellPeekResult{ShellID: shellID, Status: status, Matched: matched}
 }
 
 func (service *Service) awaitShellSnapshotOnce(stream *ActiveStream, args awaitShellArgs) awaitShellResult {
@@ -355,6 +400,13 @@ func (service *Service) refreshBackgroundShellFromTerminalFile(stream *ActiveStr
 	}
 	stream.mu.Lock()
 	terminalsFolder := strings.TrimSpace(stream.TerminalsFolder)
+	// Fallback về thư mục đã lưu theo từng shell khi stream.TerminalsFolder đang
+	// trống, để đường đọc file không bị tắt âm thầm giữa chừng.
+	if terminalsFolder == "" {
+		if existing := stream.BackgroundShells[shellID]; existing != nil {
+			terminalsFolder = strings.TrimSpace(existing.TerminalsFolder)
+		}
+	}
 	stream.mu.Unlock()
 	terminalSnapshot, ok := readTerminalShellFileSnapshot(terminalsFolder, shellID)
 	if !ok {
@@ -366,6 +418,9 @@ func (service *Service) refreshBackgroundShellFromTerminalFile(stream *ActiveStr
 	state := ensureBackgroundShellStateLocked(stream, shellID, runtimecore.PendingExec{}, firstNonZeroTime(terminalSnapshot.StartedAt, now))
 	if state == nil {
 		return
+	}
+	if terminalsFolder != "" && strings.TrimSpace(state.TerminalsFolder) == "" {
+		state.TerminalsFolder = terminalsFolder
 	}
 	if state.Command == "" {
 		state.Command = terminalSnapshot.Command
@@ -627,6 +682,9 @@ func (service *Service) observeBackgroundShellSpawnResultLocked(stream *ActiveSt
 		state.Command = firstNonEmpty(strings.TrimSpace(success.GetCommand()), state.Command)
 		state.WorkingDirectory = firstNonEmpty(strings.TrimSpace(success.GetWorkingDirectory()), state.WorkingDirectory)
 		state.PID = pid
+		if folder := strings.TrimSpace(stream.TerminalsFolder); folder != "" {
+			state.TerminalsFolder = folder
+		}
 		state.Status = backgroundShellStatusBackgrounded
 		state.OriginalToolCallID = firstNonEmpty(strings.TrimSpace(pending.ToolCallID), state.OriginalToolCallID)
 		state.OriginalExecID = firstNonEmpty(strings.TrimSpace(pending.ExecID), state.OriginalExecID)
@@ -759,6 +817,9 @@ func (service *Service) observeShellStreamLocked(stream *ActiveStream, pending r
 		state.Command = firstNonEmpty(strings.TrimSpace(event.Backgrounded.GetCommand()), state.Command)
 		state.WorkingDirectory = firstNonEmpty(strings.TrimSpace(event.Backgrounded.GetWorkingDirectory()), state.WorkingDirectory)
 		state.PID = event.Backgrounded.Pid
+		if folder := strings.TrimSpace(stream.TerminalsFolder); folder != "" {
+			state.TerminalsFolder = folder
+		}
 		state.Status = backgroundShellStatusBackgrounded
 		state.OriginalToolCallID = strings.TrimSpace(pending.ToolCallID)
 		state.OriginalExecID = strings.TrimSpace(pending.ExecID)
