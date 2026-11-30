@@ -109,6 +109,33 @@ func TestNormalizeConfigKeepsCommitMessageModelFields(t *testing.T) {
 	}
 }
 
+// TestNormalizeConfigResponseLanguage chốt chuẩn hoá ngôn ngữ khoá cứng: các bí danh quy về
+// nhãn chuẩn, rỗng/"auto" về "" (mirror), giá trị lạ giữ nguyên để thêm ngôn ngữ không sửa code.
+func TestNormalizeConfigResponseLanguage(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"", ""},
+		{"auto", ""},
+		{"  AUTO  ", ""},
+		{"vi", "Vietnamese"},
+		{"Vietnamese", "Vietnamese"},
+		{"tiếng việt", "Vietnamese"},
+		{"EN", "English"},
+		{" english ", "English"},
+		{"Français", "Français"}, // giá trị lạ giữ nguyên
+	}
+	for _, c := range cases {
+		input := DefaultConfig()
+		input.ResponseLanguage = c.in
+		normalized, err := NormalizeConfig(input)
+		if err != nil {
+			t.Fatalf("NormalizeConfig(%q): %v", c.in, err)
+		}
+		if normalized.ResponseLanguage != c.want {
+			t.Fatalf("normalizeResponseLanguage(%q) = %q, want %q", c.in, normalized.ResponseLanguage, c.want)
+		}
+	}
+}
+
 func TestNormalizeConfigMemoryDefaults(t *testing.T) {
 	disabled := false
 	input := DefaultConfig()

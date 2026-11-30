@@ -326,6 +326,12 @@ type projectMemoryConfig interface {
 	MemoryOverviewMaxBytes() int
 }
 
+// responseLanguageConfig là seam tới config.Manager cho ngôn ngữ trả lời đã khoá cứng.
+// Rỗng = auto (phản chiếu ngôn ngữ input).
+type responseLanguageConfig interface {
+	ResponseLanguage() string
+}
+
 type agentModelMemory interface {
 	LastAgentModelHash() string
 	SaveLastAgentModelHash(context.Context, string) error
@@ -354,8 +360,12 @@ func NewService(historyRoot string, resolver modeladapter.ChannelResolver) *Serv
 	if candidate, ok := resolver.(projectMemoryConfig); ok {
 		memoryConfig = candidate
 	}
+	var responseLangConfig responseLanguageConfig
+	if candidate, ok := resolver.(responseLanguageConfig); ok {
+		responseLangConfig = candidate
+	}
 	debug := newDebugRecorder(historyRoot, broker, debugConfig)
-	promptCompiler := NewPromptCompiler(projector, NewToolCatalog(), NewReminderInjector(), rules, contentBlobs)
+	promptCompiler := NewPromptCompiler(projector, NewToolCatalog(), NewReminderInjector(responseLangConfig), rules, contentBlobs)
 	promptCompiler.SetMemoryDependencies(memoryStore, memoryConfig)
 	service := &Service{
 		store:              store,

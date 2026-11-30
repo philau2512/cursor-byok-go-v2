@@ -71,6 +71,10 @@ type Config struct {
 	// MemoryOverviewMaxBytes là ngân sách byte của block overview trong request;
 	// 0 = mặc định 4096, clamp [512, 16384].
 	MemoryOverviewMaxBytes int `json:"memoryOverviewMaxBytes,omitempty" yaml:"memoryOverviewMaxBytes,omitempty"`
+	// ResponseLanguage khoá cứng ngôn ngữ model dùng khi trả lời ("Vietnamese"/"English").
+	// Rỗng hoặc "auto" = hành vi cũ: phản chiếu ngôn ngữ của request người dùng. Khi đã set,
+	// chat tiếng Anh vẫn phải trả lời bằng ngôn ngữ đã chọn, không phụ thuộc prompt đoán.
+	ResponseLanguage string `json:"responseLanguage,omitempty" yaml:"responseLanguage,omitempty"`
 }
 
 func DefaultConfig() Config {
@@ -104,6 +108,7 @@ func NormalizeConfig(input Config) (Config, error) {
 	output.MemoryEnabled = input.MemoryEnabled
 	output.MemoryAutoCapture = input.MemoryAutoCapture
 	output.MemoryOverviewMaxBytes = normalizeMemoryOverviewMaxBytes(input.MemoryOverviewMaxBytes)
+	output.ResponseLanguage = normalizeResponseLanguage(input.ResponseLanguage)
 	adapters, err := NormalizeModelAdapterConfigs(input.ModelAdapters)
 	if err != nil {
 		return Config{}, err
@@ -128,6 +133,24 @@ func normalizeMemoryOverviewMaxBytes(value int) int {
 		return memoryOverviewMaxBytesCap
 	default:
 		return value
+	}
+}
+
+// normalizeResponseLanguage quy ngôn ngữ đã khoá về nhãn chuẩn. Rỗng/"auto" trả "" nghĩa là
+// để model tự phản chiếu ngôn ngữ input (hành vi cũ). vi/vietnamese -> "Vietnamese",
+// en/english -> "English". Giá trị lạ giữ nguyên sau trim để thêm ngôn ngữ mới không cần sửa code.
+func normalizeResponseLanguage(value string) string {
+	trimmed := strings.TrimSpace(value)
+	switch {
+	case trimmed == "", strings.EqualFold(trimmed, "auto"):
+		return ""
+	case strings.EqualFold(trimmed, "vi"), strings.EqualFold(trimmed, "vietnamese"),
+		strings.EqualFold(trimmed, "tiếng việt"), strings.EqualFold(trimmed, "tieng viet"):
+		return "Vietnamese"
+	case strings.EqualFold(trimmed, "en"), strings.EqualFold(trimmed, "english"):
+		return "English"
+	default:
+		return trimmed
 	}
 }
 
