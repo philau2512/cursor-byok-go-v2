@@ -1,6 +1,8 @@
 <script setup>
 import Button from "@/components/ui/Button.vue";
 import Card from "@/components/ui/Card.vue";
+import Select from "@/components/ui/Select.vue";
+import Switch from "@/components/ui/Switch.vue";
 import HomeMetricsCard from "@/components/HomeMetricsCard.vue";
 import CursorAccountCard from "@/components/CursorAccountCard.vue";
 import { useMessage } from "@/composables/useMessage";
@@ -10,6 +12,7 @@ import {
   appViewState,
   openConfigWindow,
   openModelConfigWindow,
+  persistUserConfig,
   syncHomeMetrics,
   syncServiceState,
   toUserError,
@@ -21,6 +24,52 @@ import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 const AD_UPDATED_EVENT = "ad:updated";
 const OPEN_AD_EVENT = "cursor:open-ad";
 const message = useMessage();
+
+// Tuỳ chọn ngôn ngữ trả lời khoá cứng. value là token gửi sang config Go (ResponseLanguage);
+// "" = auto (phản chiếu ngôn ngữ input như hành vi cũ). Nhãn là chuỗi nguồn zh-CN.
+const responseLanguageOptions = [
+  { label: "跟随输入语言（自动）", value: "" },
+  { label: "越南语（Vietnamese）", value: "Vietnamese" },
+  { label: "英语（English）", value: "English" },
+];
+
+async function handleResponseLanguageChange(value) {
+  appState.configResponseLanguage = value;
+  const result = await persistUserConfig();
+  if (!result.ok) {
+    message(`保存失败：${result.error}`);
+    return;
+  }
+  message("回复语言已保存，下一轮对话生效");
+}
+
+// Autostart chỉ khả dụng trên Windows (đăng ký khoá Run HKCU). Nền tảng khác ẩn toggle vì
+// phía Go là no-op, hiện ra rồi bấm cũng không có tác dụng.
+const isWindowsPlatform = computed(() => {
+  const platform = String(navigator?.userAgentData?.platform || navigator?.platform || navigator?.userAgent || "");
+  return /win/i.test(platform);
+});
+const autoStartBusy = ref(false);
+
+async function handleAutoStartChange(value) {
+  if (autoStartBusy.value) {
+    return;
+  }
+  autoStartBusy.value = true;
+  const previous = appState.configAutoStart;
+  appState.configAutoStart = value;
+  try {
+    const result = await persistUserConfig();
+    if (!result.ok) {
+      appState.configAutoStart = previous;
+      message(`保存失败：${result.error}`);
+      return;
+    }
+    message(value ? "已开启开机自启" : "已关闭开机自启");
+  } finally {
+    autoStartBusy.value = false;
+  }
+}
 
 const adRuntime = ref(null);
 let unsubscribeAdUpdated = null;
@@ -175,6 +224,33 @@ onBeforeUnmount(() => {
     </Card>
 
     <CursorAccountCard />
+
+    <Card>
+      <div class="flex items-center justify-between gap-4">
+        <div>
+          <h2 class="text-base font-medium text-white">回复语言</h2>
+          <div class="text-sm text-[#a3a3a3]">强制助手始终用所选语言回复，即使用户用其他语言提问</div>
+        </div>
+        <div class="w-[220px] max-w-full">
+          <Select
+            :model-value="appState.configResponseLanguage"
+            :options="responseLanguageOptions"
+            aria-label="回复语言"
+            @update:model-value="handleResponseLanguageChange"
+          />
+        </div>
+      </div>
+    </Card>
+
+    <Card v-if="isWindowsPlatform">
+      <Switch
+        label="开机自动启动"
+        description="登录 Windows 后自动在后台启动助手（最小化到托盘，不抢占焦点）"
+        :enabled="appState.configAutoStart"
+        :busy="autoStartBusy"
+        @change="handleAutoStartChange"
+      />
+    </Card>
 
     <Card class="">
       <div class="flex items-center justify-between gap-4">

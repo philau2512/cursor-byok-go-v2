@@ -116,6 +116,17 @@ func (coalescer *adRefreshCoalescer) run() {
 	}
 }
 
+// autostartRequested báo tiến trình được Windows bật lúc đăng nhập (qua giá trị Run có cờ
+// --autostart). Khi đó cửa sổ chính mở ẨN xuống tray, không cướp focus của người dùng.
+func autostartRequested(args []string) bool {
+	for _, arg := range args {
+		if strings.EqualFold(arg, "--autostart") || strings.EqualFold(arg, "/autostart") {
+			return true
+		}
+	}
+	return false
+}
+
 // Run 用于处理与 Run 相关的逻辑。
 func Run(resources EmbeddedResources) error {
 	logger.Init()
@@ -207,8 +218,17 @@ func Run(resources EmbeddedResources) error {
 		SingleInstance: &application.SingleInstanceOptions{
 			UniqueID: "com.cursor-assistant.single-instance",
 			OnSecondInstanceLaunch: func(data application.SecondInstanceData) {
-				logger.Infof("检测到实例请求，已忽略")
-				// 不激活窗口，避免干扰用户工作
+				// Instance thứ hai luôn thoát (khóa single-instance); callback chạy ở instance đầu.
+				// Nếu bản vừa được gọi là do autostart (vd updater vừa Start-Process), giữ nguyên
+				// hiện trạng, KHÔNG bật window để khỏi cướp focus.
+				if autostartRequested(data.Args) {
+					logger.Infof("检测到实例请求（autostart），已忽略")
+					return
+				}
+				// Người dùng double-click biểu tượng khi instance autostart đang ẩn -> hiện cửa sổ.
+				if mainWindow != nil {
+					mainWindow.Show().Focus()
+				}
 			},
 		},
 	})
@@ -269,7 +289,7 @@ func Run(resources EmbeddedResources) error {
 		DisableResize:       false,
 		Frameless:           goruntime.GOOS == "windows",
 		URL:                 "/",
-		Hidden:              false,
+		Hidden:              autostartRequested(os.Args),
 		HideOnEscape:        false,
 		MinimiseButtonState: application.ButtonEnabled,
 		MaximiseButtonState: application.ButtonEnabled,

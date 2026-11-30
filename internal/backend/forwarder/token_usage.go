@@ -241,35 +241,36 @@ func runtimeStatePayloadFromConversationState(state *agentv1.ConversationStateSt
 	return payload, ok, nil
 }
 
-func (service *Service) updateConversationTokenState(stream *ActiveStream, conversationID string, usage turnUsageSnapshot, modelCallID string, finalizeAutoCompaction bool) error {
-	if service == nil || !usage.hasAny() {
-		return nil
+// applyConversationTokenState ghi kết quả usage của một lần gọi model vào metadata
+// hội thoại. Tách riêng để boundary có thể áp dụng cùng LastProviderCall trong một
+// lần ghi duy nhất.
+func applyConversationTokenState(item *ConversationFile, usage turnUsageSnapshot, modelCallID string, finalizeAutoCompaction bool, autoCompactionReserveTokens int64, now time.Time) {
+	if item == nil {
+		return
 	}
-	now := time.Now().UTC()
-	autoCompactionReserveTokens := int64(compactionAutoReserveTokens)
+	promptTokensTotal := usage.promptTokensTotal()
+	if promptTokensTotal > 0 {
+		item.TokenDetailsUsedTokens = clampInt64ToUint32(promptTokensTotal)
+	}
+	if item.TokenDetailsMaxTokens == 0 {
+		item.TokenDetailsMaxTokens = projectedConversationMaxTokens
+	}
 	if finalizeAutoCompaction {
-		autoCompactionReserveTokens = service.resolveCompactionReserveTokens(activeStreamModelID(stream))
-		if autoCompactionReserveTokens <= 0 {
-			autoCompactionReserveTokens = compactionAutoReserveTokens
-		}
+		updateConversationAutoCompactionState(item, usage.requestTokensTotal(), autoCompactionReserveTokens, modelCallID, now)
 	}
-	_, err := service.updateConversationMetaAndCheckpoint(stream, conversationID, func(item *ConversationFile) error {
-		if item == nil {
-			return nil
-		}
-		promptTokensTotal := usage.promptTokensTotal()
-		if promptTokensTotal > 0 {
-			item.TokenDetailsUsedTokens = clampInt64ToUint32(promptTokensTotal)
-		}
-		if item.TokenDetailsMaxTokens == 0 {
-			item.TokenDetailsMaxTokens = projectedConversationMaxTokens
-		}
-		if finalizeAutoCompaction {
-			updateConversationAutoCompactionState(item, usage.requestTokensTotal(), autoCompactionReserveTokens, modelCallID, now)
-		}
-		return nil
-	})
-	return err
+}
+
+// compactionReserveTokensForFinalize trả về reserve tokens dùng cho auto-compaction,
+// chỉ có nghĩa khi finalizeAutoCompaction được bật.
+func (service *Service) compactionReserveTokensForFinalize(stream *ActiveStream, finalizeAutoCompaction bool) int64 {
+	autoCompactionReserveTokens := int64(compactionAutoReserveTokens)
+	if !finalizeAutoCompaction {
+		return autoCompactionReserveTokens
+	}
+	if resolved := service.resolveCompactionReserveTokens(activeStreamModelID(stream)); resolved > 0 {
+		autoCompactionReserveTokens = resolved
+	}
+	return autoCompactionReserveTokens
 }
 
 func activeStreamModelID(stream *ActiveStream) string {
@@ -319,10 +320,13 @@ func clearConversationAutoCompactionState(conversation *ConversationFile) {
 	conversation.AutoCompactionSourceModelCallID = ""
 }
 
-func (service *Service) recordTurnUsageSnapshot(stream *ActiveStream, conversationID string, turnSeq int64, requestID string, modelCallID string, status string, usage turnUsageSnapshot, errorText string, turnFinalized bool) error {
-	_ = turnFinalized
+// prepareProviderUsageEvent ghi usage event của một lần gọi model vào usage store và
+// trả về bản ghi metadata tương ứng. Tách chuẩn bị khỏi phần ghi metadata để ranh giới
+// model call chỉ cần một lần updateConversationMetaAndCheckpoint cho toàn bộ dữ liệu
+// của pass đó.
+func (service *Service) prepareProviderUsageEvent(stream *ActiveStream, requestID string, modelCallID string, status string, usage turnUsageSnapshot, errorText string) (*ConversationProviderCall, error) {
 	if service == nil || strings.TrimSpace(requestID) == "" {
-		return nil
+		return nil, nil
 	}
 	modelID := ""
 	modelName := ""
@@ -354,6 +358,8 @@ func (service *Service) recordTurnUsageSnapshot(stream *ActiveStream, conversati
 		modelName = strings.TrimSpace(usage.Model)
 	}
 	effectiveModelCallID := firstNonEmpty(strings.TrimSpace(modelCallID), strings.TrimSpace(requestID))
+	ttftMS := durationMilliseconds(requestPreparedAt, firstEventAt)
+	durationMS := durationMilliseconds(requestPreparedAt, lastEventAt)
 	if service.usageStore != nil {
 		if err := service.usageStore.UpsertEvent(usageFileEvent{
 			EventID:                 usageEventID(requestID, effectiveModelCallID),
@@ -368,45 +374,79 @@ func (service *Service) recordTurnUsageSnapshot(stream *ActiveStream, conversati
 			CompileDurationMS:       usage.CompileDurationMS,
 			EstimatedPromptTokens:   usage.EstimatedPromptTokens,
 			ReplayMessageCount:      usage.ReplayMessageCount,
-			TTFTMS:                  durationMilliseconds(requestPreparedAt, firstEventAt),
-			DurationMS:              durationMilliseconds(requestPreparedAt, lastEventAt),
+			TTFTMS:                  ttftMS,
+			DurationMS:              durationMS,
 			CacheReadUsageAvailable: usage.CacheReadPresent,
 		}); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	if strings.TrimSpace(conversationID) != "" {
-		_, err := service.updateConversationMetaAndCheckpoint(stream, conversationID, func(item *ConversationFile) error {
-			if item == nil {
-				return nil
-			}
-			item.LastProviderCall = &ConversationProviderCall{
-				RequestID:               strings.TrimSpace(requestID),
-				ModelCallID:             effectiveModelCallID,
-				Provider:                provider,
-				Model:                   modelName,
-				ProviderPass:            usage.ProviderPass,
-				CompileDurationMS:       nonNegativeInt64(usage.CompileDurationMS),
-				EstimatedPromptTokens:   nonNegativeInt64(usage.EstimatedPromptTokens),
-				ReplayMessageCount:      usage.ReplayMessageCount,
-				TTFTMS:                  durationMilliseconds(requestPreparedAt, firstEventAt),
-				DurationMS:              durationMilliseconds(requestPreparedAt, lastEventAt),
-				CacheReadTokens:         nonNegativeInt64(usage.CacheReadTokens),
-				CacheReadUsageAvailable: usage.CacheReadPresent,
-				FirstEventAt:            firstEventAt,
-				Status:                  strings.TrimSpace(status),
-				ErrorText:               strings.TrimSpace(errorText),
-				UpdatedAt:               lastEventAt,
-			}
-			return nil
-		})
-		if err != nil {
-			return err
-		}
-	}
+	return &ConversationProviderCall{
+		RequestID:               strings.TrimSpace(requestID),
+		ModelCallID:             effectiveModelCallID,
+		Provider:                provider,
+		Model:                   modelName,
+		ProviderPass:            usage.ProviderPass,
+		CompileDurationMS:       nonNegativeInt64(usage.CompileDurationMS),
+		EstimatedPromptTokens:   nonNegativeInt64(usage.EstimatedPromptTokens),
+		ReplayMessageCount:      usage.ReplayMessageCount,
+		TTFTMS:                  ttftMS,
+		DurationMS:              durationMS,
+		CacheReadTokens:         nonNegativeInt64(usage.CacheReadTokens),
+		CacheReadUsageAvailable: usage.CacheReadPresent,
+		FirstEventAt:            firstEventAt,
+		Status:                  strings.TrimSpace(status),
+		ErrorText:               strings.TrimSpace(errorText),
+		UpdatedAt:               lastEventAt,
+	}, nil
+}
+
+func (service *Service) recordTurnUsageSnapshot(stream *ActiveStream, conversationID string, turnSeq int64, requestID string, modelCallID string, status string, usage turnUsageSnapshot, errorText string, turnFinalized bool) error {
+	_ = turnFinalized
 	_ = turnSeq
-	_ = startedAt
-	return nil
+	lastCall, err := service.prepareProviderUsageEvent(stream, requestID, modelCallID, status, usage, errorText)
+	if err != nil || lastCall == nil {
+		return err
+	}
+	if strings.TrimSpace(conversationID) == "" {
+		return nil
+	}
+	_, err = service.updateConversationMetaAndCheckpoint(stream, conversationID, func(item *ConversationFile) error {
+		if item == nil {
+			return nil
+		}
+		item.LastProviderCall = lastCall
+		return nil
+	})
+	return err
+}
+
+// recordTurnUsageSnapshotWithTokenState là đường dùng ở ranh giới model call: nó ghi
+// usage event rồi áp dụng cả LastProviderCall và token state trong ĐÚNG một lần ghi
+// metadata. Trước đây hai phần này tách thành hai lượt đọc-sửa-ghi state.json.
+func (service *Service) recordTurnUsageSnapshotWithTokenState(stream *ActiveStream, conversationID string, turnSeq int64, requestID string, modelCallID string, status string, usage turnUsageSnapshot, errorText string, finalizeAutoCompaction bool) error {
+	_ = turnSeq
+	lastCall, err := service.prepareProviderUsageEvent(stream, requestID, modelCallID, status, usage, errorText)
+	if err != nil || lastCall == nil {
+		return err
+	}
+	if strings.TrimSpace(conversationID) == "" {
+		return nil
+	}
+	now := time.Now().UTC()
+	applyTokenState := usage.hasAny()
+	autoCompactionReserveTokens := service.compactionReserveTokensForFinalize(stream, finalizeAutoCompaction)
+	_, err = service.updateConversationMetaAndCheckpoint(stream, conversationID, func(item *ConversationFile) error {
+		if item == nil {
+			return nil
+		}
+		item.LastProviderCall = lastCall
+		if applyTokenState {
+			applyConversationTokenState(item, usage, modelCallID, finalizeAutoCompaction, autoCompactionReserveTokens, now)
+		}
+		return nil
+	})
+	return err
 }
 
 func durationMilliseconds(startedAt time.Time, finishedAt time.Time) int64 {

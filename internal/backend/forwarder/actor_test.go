@@ -53,8 +53,8 @@ func TestScheduleStreamTimerDoesNotReuseClearedToken(t *testing.T) {
 
 func TestTakeProviderOutputForToolConsumesReasoningOnce(t *testing.T) {
 	stream := &ActiveStream{
-		ProviderAccumulatedText:                     "I will inspect both files.",
-		ProviderAccumulatedReasoning:                "Planning two reads.",
+		providerTextBuffer:                          []byte("I will inspect both files."),
+		providerReasoningBuffer:                     []byte("Planning two reads."),
 		ProviderAccumulatedReasoningSignature:       "signature-1",
 		ProviderAccumulatedReasoningSignatureSource: "openai_responses",
 		ProviderAccumulatedReasoningItemID:          "reasoning-1",

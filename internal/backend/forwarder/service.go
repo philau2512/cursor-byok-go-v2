@@ -326,6 +326,12 @@ type projectMemoryConfig interface {
 	MemoryOverviewMaxBytes() int
 }
 
+// responseLanguageConfig là seam tới config.Manager cho ngôn ngữ trả lời đã khoá cứng.
+// Rỗng = auto (phản chiếu ngôn ngữ input).
+type responseLanguageConfig interface {
+	ResponseLanguage() string
+}
+
 type agentModelMemory interface {
 	LastAgentModelHash() string
 	SaveLastAgentModelHash(context.Context, string) error
@@ -354,8 +360,12 @@ func NewService(historyRoot string, resolver modeladapter.ChannelResolver) *Serv
 	if candidate, ok := resolver.(projectMemoryConfig); ok {
 		memoryConfig = candidate
 	}
+	var responseLangConfig responseLanguageConfig
+	if candidate, ok := resolver.(responseLanguageConfig); ok {
+		responseLangConfig = candidate
+	}
 	debug := newDebugRecorder(historyRoot, broker, debugConfig)
-	promptCompiler := NewPromptCompiler(projector, NewToolCatalog(), NewReminderInjector(), rules, contentBlobs)
+	promptCompiler := NewPromptCompiler(projector, NewToolCatalog(), NewReminderInjector(responseLangConfig), rules, contentBlobs)
 	promptCompiler.SetMemoryDependencies(memoryStore, memoryConfig)
 	service := &Service{
 		store:              store,
@@ -1103,8 +1113,7 @@ func (service *Service) handleRunIntent(intent InboundIntent) error {
 	stream.TimerTokens = make(map[string]uint64)
 	stream.CurrentProviderToken++
 	stream.CurrentCompactionToken++
-	stream.ProviderAccumulatedText = ""
-	stream.ProviderAccumulatedReasoning = ""
+	stream.resetProviderAccumulatedOutput()
 	stream.ProviderAccumulatedReasoningSignature = ""
 	stream.ProviderAccumulatedReasoningSignatureSource = ""
 	stream.ProviderAccumulatedReasoningItemID = ""
@@ -1262,8 +1271,8 @@ func (service *Service) persistInterruptedProviderOutput(stream *ActiveStream) (
 	requestID := strings.TrimSpace(stream.RequestID)
 	modelCallID := strings.TrimSpace(stream.CurrentModelCallID)
 	providerPass := stream.ProviderPassCount
-	text := stream.ProviderAccumulatedText
-	reasoning := stream.ProviderAccumulatedReasoning
+	text := stream.providerAccumulatedText()
+	reasoning := stream.providerAccumulatedReasoning()
 	reasoningSignature := stream.ProviderAccumulatedReasoningSignature
 	reasoningSignatureSource := stream.ProviderAccumulatedReasoningSignatureSource
 	reasoningItemID := stream.ProviderAccumulatedReasoningItemID
@@ -1796,8 +1805,7 @@ func (service *Service) driveProvider(stream *ActiveStream) error {
 	stream.CurrentModelCallID = uuid.NewString()
 	stream.CurrentProviderToken++
 	currentToken := stream.CurrentProviderToken
-	stream.ProviderAccumulatedText = ""
-	stream.ProviderAccumulatedReasoning = ""
+	stream.resetProviderAccumulatedOutput()
 	stream.ProviderAccumulatedReasoningSignature = ""
 	stream.ProviderAccumulatedReasoningSignatureSource = ""
 	stream.ProviderAccumulatedReasoningItemID = ""
@@ -2686,7 +2694,8 @@ func (service *Service) closeStreamWithProviderError(
 	if err := service.flushAssistantText(stream, conversationID, turnSeq, requestID, accumulatedText, accumulatedReasoning, accumulatedReasoningSignature, accumulatedReasoningSignatureSource, accumulatedReasoningItemID, accumulatedReasoningStatus, accumulatedReasoningSummary, allowReasoningOnly); err != nil {
 		return fmt.Errorf("flush provider error assistant output: %w", err)
 	}
-	if err := service.recordTurnUsageSnapshot(stream, conversationID, turnSeq, requestID, modelCallID, "provider_error", usage, errorText, false); err != nil {
+	// Snapshot provider và token state ghi một lượt, giống đường provider thành công.
+	if err := service.recordTurnUsageSnapshotWithTokenState(stream, conversationID, turnSeq, requestID, modelCallID, "provider_error", usage, errorText, false); err != nil {
 		return fmt.Errorf("record provider error usage: %w", err)
 	}
 	if _, err := service.appendConversationEntries(stream, conversationID, []HistoryEntry{
@@ -2699,9 +2708,6 @@ func (service *Service) closeStreamWithProviderError(
 	}
 	if err := service.recordTurnFinalizedSnapshot(stream, conversationID, turnSeq, requestID, "provider_error", errorText); err != nil {
 		return fmt.Errorf("record provider error turn finalized: %w", err)
-	}
-	if err := service.updateConversationTokenState(stream, conversationID, usage, modelCallID, false); err != nil {
-		return err
 	}
 	return service.failActiveStream(stream, conversationID, requestID, modelCallID, "provider_error", errorText)
 }

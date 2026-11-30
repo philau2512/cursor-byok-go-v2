@@ -167,21 +167,66 @@ func TestDetectRequestLanguage(t *testing.T) {
 
 func TestResponseLanguageReminderSuppressesWhenUnchanged(t *testing.T) {
 	conversation := &ConversationFile{NextTurnSeq: 2}
-	first := responseLanguageReminderText(conversation, "Vui lòng refactor component này giúp tôi")
+	first := responseLanguageReminderText(conversation, "Vui lòng refactor component này giúp tôi", "")
 	if first == nil {
 		t.Fatal("expected a language reminder for Vietnamese request")
 	}
 	persistPromptContextEntry(conversation, *first)
-	if again := responseLanguageReminderText(conversation, "Cái khác cũng tiếng Việt và dài đủ tín hiệu"); again != nil {
+	if again := responseLanguageReminderText(conversation, "Cái khác cũng tiếng Việt và dài đủ tín hiệu", ""); again != nil {
 		t.Fatal("same detected language must not re-emit the reminder")
 	}
 	// Đổi ngôn ngữ -> bản mới được append, không sửa bản cũ.
-	switchToEnglish := responseLanguageReminderText(conversation, "Now switch the answer language to English please")
+	switchToEnglish := responseLanguageReminderText(conversation, "Now switch the answer language to English please", "")
 	if switchToEnglish == nil {
 		t.Fatal("language switch must emit a new reminder")
 	}
 	if switchToEnglish.ContentHash == first.ContentHash {
 		t.Fatal("reminder content must differ after a language switch")
+	}
+}
+
+// fakeResponseLanguageConfig mô phỏng config.Manager trả về ngôn ngữ đã khoá cứng.
+type fakeResponseLanguageConfig struct{ language string }
+
+func (f fakeResponseLanguageConfig) ResponseLanguage() string { return f.language }
+
+// TestPinnedResponseLanguageOverridesEnglishInput là hợp đồng cốt lõi của tính năng: khi user
+// chọn "Vietnamese" trong Settings, model phải bị ra lệnh trả lời tiếng Việt kể cả khi request
+// bằng tiếng Anh — không còn đoán theo input nữa.
+func TestPinnedResponseLanguageOverridesEnglishInput(t *testing.T) {
+	injector := NewReminderInjector(fakeResponseLanguageConfig{language: "Vietnamese"})
+	conversation := &ConversationFile{ConversationID: "conv-lang-pin", NextTurnSeq: 2}
+	reminders := injector.Inject(agentv1.AgentMode_AGENT_MODE_AGENT, conversation, nil,
+		"Fix this compilation error and verify the tests pass", []string{"Read", "Shell"})
+	context, ok := promptContextBySource(reminders.PromptContexts, promptContextSourceResponseLanguage)
+	if !ok {
+		t.Fatalf("pinned language must emit a response_language reminder; sources=%v", sourceNames(reminders.PromptContexts))
+	}
+	content := context.Message.Content
+	if !strings.Contains(content, "Always respond in Vietnamese") {
+		t.Fatalf("pinned reminder must hard-pin the language:\n%s", content)
+	}
+	if strings.Contains(content, "match the language of the user's requests (English)") {
+		t.Fatalf("pinned mode must NOT fall back to input mirroring:\n%s", content)
+	}
+}
+
+// TestUnsetResponseLanguageKeepsAutoMirror chứng minh không hồi quy: khi chưa khoá (nil seam),
+// request tiếng Anh vẫn đi theo đường mirror cũ.
+func TestUnsetResponseLanguageKeepsAutoMirror(t *testing.T) {
+	injector := NewReminderInjector()
+	conversation := &ConversationFile{ConversationID: "conv-lang-auto", NextTurnSeq: 2}
+	reminders := injector.Inject(agentv1.AgentMode_AGENT_MODE_AGENT, conversation, nil,
+		"Fix this compilation error and verify the tests pass", []string{"Read", "Shell"})
+	context, ok := promptContextBySource(reminders.PromptContexts, promptContextSourceResponseLanguage)
+	if !ok {
+		t.Fatalf("auto mode should still emit a mirror reminder for English input; sources=%v", sourceNames(reminders.PromptContexts))
+	}
+	if !strings.Contains(context.Message.Content, "match the language of the user's requests (English)") {
+		t.Fatalf("auto mode must mirror the detected language:\n%s", context.Message.Content)
+	}
+	if strings.Contains(context.Message.Content, "Always respond in") {
+		t.Fatalf("auto mode must not use the pinned wording:\n%s", context.Message.Content)
 	}
 }
 

@@ -67,6 +67,9 @@ func (service *Service) snapshotCheckpointConversation(stream *ActiveStream) (*C
 	return conversation, pendingExecs, pendingInteractions, nil
 }
 
+// appendConversationEntries nối entry mới vào transcript. checkpointWriteMu giữ thứ tự
+// ghi tuần tự, còn stream.mu chỉ bọc phần in-memory: lời gọi store có thể phải chờ
+// conversation.lock và không được chặn broker.Publish / ReadFromCursor của request này.
 func (service *Service) appendConversationEntries(stream *ActiveStream, conversationID string, entries []HistoryEntry) ([]HistoryEntry, error) {
 	if len(entries) == 0 {
 		return nil, nil
@@ -74,16 +77,20 @@ func (service *Service) appendConversationEntries(stream *ActiveStream, conversa
 	if stream == nil {
 		return nil, fmt.Errorf("active stream is required")
 	}
+	stream.checkpointWriteMu.Lock()
+	defer stream.checkpointWriteMu.Unlock()
+
 	stream.mu.Lock()
 	if stream.CheckpointConversation == nil {
 		stream.mu.Unlock()
 		return nil, fmt.Errorf("checkpoint conversation is not initialized")
 	}
 	working := cloneConversationFile(stream.CheckpointConversation)
+	stream.mu.Unlock()
+
 	if service.store != nil {
 		persisted, assigned, err := service.store.AppendEntries(conversationID, resetEntrySequences(entries))
 		if err != nil {
-			stream.mu.Unlock()
 			return nil, err
 		}
 		if persisted != nil {
@@ -91,12 +98,14 @@ func (service *Service) appendConversationEntries(stream *ActiveStream, conversa
 		} else {
 			appendEntriesInPlace(working, assigned)
 		}
+		stream.mu.Lock()
 		stream.CheckpointConversation = working
 		stream.UpdatedAt = time.Now().UTC()
 		stream.mu.Unlock()
 		return assigned, nil
 	}
 	assigned := appendEntriesInPlace(working, entries)
+	stream.mu.Lock()
 	stream.CheckpointConversation = working
 	stream.UpdatedAt = time.Now().UTC()
 	stream.mu.Unlock()
@@ -125,23 +134,36 @@ func firstWorkspacePath(paths []string) string {
 	return ""
 }
 
+// updateConversationMetaAndCheckpoint áp dụng một bản vá metadata lên snapshot in-memory
+// rồi ghi xuống đĩa. checkpointWriteMu giữ thứ tự ghi tuần tự, còn stream.mu chỉ được giữ
+// trong các đoạn in-memory: broker.Publish và ReadFromCursor dùng chính mutex đó, nên giữ
+// nó qua disk I/O (đặc biệt khi chờ conversation.lock) sẽ chặn cả đường relay event.
 func (service *Service) updateConversationMetaAndCheckpoint(stream *ActiveStream, conversationID string, update func(*ConversationFile) error) (*ConversationFile, error) {
 	if stream == nil {
 		return nil, fmt.Errorf("active stream is required")
 	}
+	stream.checkpointWriteMu.Lock()
+	defer stream.checkpointWriteMu.Unlock()
+
 	stream.mu.Lock()
-	defer stream.mu.Unlock()
 	if stream.CheckpointConversation == nil {
+		stream.mu.Unlock()
 		return nil, fmt.Errorf("checkpoint conversation is not initialized")
 	}
 	conversation := cloneConversationFile(stream.CheckpointConversation)
-	if err := update(conversation); err != nil {
+	err := update(conversation)
+	stream.mu.Unlock()
+	if err != nil {
 		return nil, err
 	}
+
 	if err := service.syncConversationRecord(conversationID, conversation); err != nil {
 		return nil, err
 	}
+
+	stream.mu.Lock()
 	stream.CheckpointConversation = conversation
 	stream.UpdatedAt = time.Now().UTC()
+	stream.mu.Unlock()
 	return cloneConversationFile(conversation), nil
 }

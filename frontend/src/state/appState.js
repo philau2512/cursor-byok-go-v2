@@ -1,4 +1,4 @@
-import { computed, reactive, watchSyncEffect } from "vue";
+import { computed, reactive, watchEffect, watchSyncEffect } from "vue";
 import { Events } from "@wailsio/runtime";
 import dayjs from "dayjs";
 import {
@@ -550,6 +550,8 @@ function normalizeConfig(source) {
       includeCacheWriteInHitRate: asBoolean(homeMetrics.includeCacheWriteInHitRate),
     },
     lastAgentModelHash: asString(raw.lastAgentModelHash),
+    responseLanguage: asString(raw.configResponseLanguage) || asString(raw.responseLanguage),
+    autoStart: asBoolean(raw.configAutoStart) || asBoolean(raw.autoStart),
   };
 }
 
@@ -568,6 +570,8 @@ function buildConfigPayload(source = appState) {
     modelAdapters: normalized.modelAdapters.map(({ id, ...adapter }) => adapter),
     homeMetrics: normalized.homeMetrics,
     lastAgentModelHash: normalized.lastAgentModelHash,
+    responseLanguage: normalized.responseLanguage,
+    autoStart: normalized.autoStart,
   };
 }
 
@@ -580,6 +584,8 @@ function applyConfigToState(config, { modelAdaptersOnly = false } = {}) {
   appState.modelAdapters = normalized.modelAdapters;
   appState.configBackendListenAddr = normalized.backendListenAddr;
   appState.configProxyListenAddr = normalized.proxyListenAddr;
+  appState.configResponseLanguage = normalized.responseLanguage;
+  appState.configAutoStart = normalized.autoStart;
   appState.includeCacheWriteInHitRate = normalized.homeMetrics.includeCacheWriteInHitRate;
   return normalized;
 }
@@ -806,6 +812,8 @@ export const appState = reactive({
   modelAdapterTestResults: {},
   configBackendListenAddr: cachedConfig.backendListenAddr,
   configProxyListenAddr: cachedConfig.proxyListenAddr,
+  configResponseLanguage: cachedConfig.responseLanguage,
+  configAutoStart: cachedConfig.autoStart,
   includeCacheWriteInHitRate: cachedConfig.homeMetrics.includeCacheWriteInHitRate,
 
   serviceRunning: asBoolean(cachedState.serviceRunning),
@@ -845,7 +853,9 @@ export const appState = reactive({
   updatePromptBusy: false,
 });
 
-watchSyncEffect(() => {
+// Ghi localStorage gộp theo tick (flush: "post") thay vì watchSyncEffect: một response
+// IPC gán ~16 field, effect sync sẽ chạy lại ~16 lần (clone + stringify + setItem mỗi lần).
+watchEffect(() => {
   if (!canUseLocalStorage()) {
     return;
   }
@@ -877,7 +887,7 @@ watchSyncEffect(() => {
   } catch (_error) {
     // ignore local persistence failures
   }
-});
+}, { flush: "post" });
 
 watchSyncEffect((onCleanup) => {
   if (typeof window === "undefined") {
@@ -1097,6 +1107,8 @@ export async function persistUserConfig() {
   return persistConfigPayload({
     ...currentConfig,
     modelAdapters: normalizeModelAdapters(appState.modelAdapters),
+    responseLanguage: appState.configResponseLanguage,
+    autoStart: appState.configAutoStart,
     homeMetrics: {
       ...currentConfig.homeMetrics,
       includeCacheWriteInHitRate: appState.includeCacheWriteInHitRate,

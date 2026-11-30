@@ -150,6 +150,15 @@ func (manager *Manager) MemoryOverviewMaxBytes() int {
 	return normalizeMemoryOverviewMaxBytes(manager.Current().MemoryOverviewMaxBytes)
 }
 
+// ResponseLanguage trả ngôn ngữ đã khoá cứng cho câu trả lời của model (đã chuẩn hoá).
+// Rỗng nghĩa là auto: để forwarder phản chiếu ngôn ngữ của request người dùng như hành vi cũ.
+func (manager *Manager) ResponseLanguage() string {
+	if manager == nil {
+		return ""
+	}
+	return normalizeResponseLanguage(manager.Current().ResponseLanguage)
+}
+
 func memoryFlagDefaultTrue(value *bool) bool {
 	if value == nil {
 		return true

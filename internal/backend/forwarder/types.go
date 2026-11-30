@@ -54,6 +54,11 @@ type ConversationFile struct {
 	NextTurnSeq            int64                                 `json:"next_turn_seq"`
 	NextEntrySeq           int64                                 `json:"next_entry_seq"`
 	Entries                []HistoryEntry                        `json:"entries,omitempty"`
+	// stateRaw giữ nguyên byte của state.json vừa đọc từ đĩa trong cùng một lượt
+	// đọc-sửa-ghi. writeConversationMetaLocked dùng nó để bỏ qua lần ghi trùng
+	// nội dung, nên không cần thêm bộ đếm fingerprint ngoài và vẫn đúng khi có
+	// tiến trình khác ghi file này. Trường không serialize (json:"-").
+	stateRaw []byte `json:"-"`
 }
 
 type ConversationRequestPrefix struct {
@@ -144,6 +149,12 @@ type manualCompactionDirective struct {
 type ActiveStream struct {
 	mu sync.Mutex
 
+	// checkpointWriteMu tuần tự hóa mọi lần ghi checkpoint ra đĩa (nối entry và
+	// cập nhật metadata). stream.mu chỉ được phép giữ khi thao tác in-memory, vì
+	// broker.Publish và ReadFromCursor dùng chính mutex đó; giữ nó qua disk I/O
+	// (nhất là khi chờ conversation.lock) sẽ chặn cả đường relay event của request.
+	checkpointWriteMu sync.Mutex
+
 	RequestID              string
 	ConversationID         string
 	TurnSeq                int64
@@ -163,17 +174,21 @@ type ActiveStream struct {
 	ProviderPassCount   int
 	ToolInvocationCount int
 	// MemorySaveCount đếm SaveMemory trong một run để rate-limit (P5).
-	MemorySaveCount                             int
-	ActorMailbox                                chan streamCommandEnvelope
-	ActorDone                                   chan struct{}
-	Phase                                       TurnPhase
-	PendingProviderAction                       providerAction
-	PendingProviderCompletion                   *pendingTurnCompletion
-	CurrentProviderToken                        uint64
-	CurrentCompactionToken                      uint64
-	TimerTokens                                 map[string]uint64
-	ProviderAccumulatedText                     string
-	ProviderAccumulatedReasoning                string
+	MemorySaveCount           int
+	ActorMailbox              chan streamCommandEnvelope
+	ActorDone                 chan struct{}
+	Phase                     TurnPhase
+	PendingProviderAction     providerAction
+	PendingProviderCompletion *pendingTurnCompletion
+	CurrentProviderToken      uint64
+	CurrentCompactionToken    uint64
+	TimerTokens               map[string]uint64
+	// providerTextBuffer và providerReasoningBuffer gom chunk bằng append []byte.
+	// Trước đây dùng `string +=` nên mỗi chunk copy toàn bộ nội dung đã tích lũy:
+	// chi phí O(n^2) theo độ dài response (đo 2.9µs/chunk ở 2.5KB -> 67.5µs/chunk
+	// ở 320KB). Chuỗi chỉ được vật chất hóa một lần khi flush.
+	providerTextBuffer                          []byte
+	providerReasoningBuffer                     []byte
 	ProviderAccumulatedReasoningSignature       string
 	ProviderAccumulatedReasoningSignatureSource string
 	ProviderAccumulatedReasoningItemID          string

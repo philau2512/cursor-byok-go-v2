@@ -4,7 +4,9 @@ import (
 	"context"
 
 	"cursor/internal/appdata"
+	"cursor/internal/autostart"
 	serverconfig "cursor/internal/backend/server/config"
+	"cursor/internal/logger"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 )
@@ -53,6 +55,9 @@ func (s *ProxyService) saveUserConfig(cfg UserConfig) error {
 	if app != nil {
 		ctx = app.Context()
 	}
+	// Đọc ý-định autostart TRƯỚC khi ghi để chỉ chạm registry khi người dùng thật sự lật toggle,
+	// tránh việc một lần lưu không liên quan (vd đổi model) âm thầm đổi hướng mục tự bật.
+	previous, _ := s.loadUserConfig()
 	var (
 		normalized UserConfig
 		err        error
@@ -66,6 +71,12 @@ func (s *ProxyService) saveUserConfig(cfg UserConfig) error {
 	}
 	if err != nil {
 		return err
+	}
+	if previous.AutoStart != normalized.AutoStart {
+		// Hiệu ứng phụ: lỗi registry không làm thất bại việc lưu config (config là chính).
+		if err := autostart.Apply(normalized.AutoStart); err != nil {
+			logger.Errorf("applied autostart failed enable=%t err=%v", normalized.AutoStart, err)
+		}
 	}
 	s.emitUserConfigChanged(normalized)
 	return nil

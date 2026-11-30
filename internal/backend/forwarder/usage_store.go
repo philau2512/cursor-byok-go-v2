@@ -145,9 +145,14 @@ func (store *UsageFileStore) UpsertEvent(event usageFileEvent) error {
 		applyUsageFileDelta(&store.document, oldEvent.At, negateUsageFileDelta(usageFileEventDelta(oldEvent)))
 	}
 	applyUsageFileDelta(&store.document, event.At, usageFileEventDelta(event))
-	store.document.RecentEvents = upsertRecentUsageEvent(store.document.RecentEvents, event)
-	store.document.RecentEvents = trimRecentUsageEvents(store.document.RecentEvents, usageRecentEventLimit)
-	store.eventIndex = buildUsageEventIndex(store.document.RecentEvents)
+	// Cập nhật index tăng dần thay vì dựng lại toàn bộ map mỗi event: một lần gọi
+	// model chỉ thêm hoặc thay đúng một event.
+	next, evicted := upsertRecentUsageEvent(store.document.RecentEvents, event, usageRecentEventLimit)
+	store.document.RecentEvents = next
+	for _, removed := range evicted {
+		delete(store.eventIndex, removed.EventID)
+	}
+	store.eventIndex[event.EventID] = event
 	store.document.SchemaVersion = usageFileSchemaVersion
 	store.document.UpdatedAt = time.Now().UTC()
 	store.generation++
@@ -372,20 +377,38 @@ func cloneUsageFileDocument(document usageFileDocument) usageFileDocument {
 	return clone
 }
 
-func upsertRecentUsageEvent(items []usageFileEvent, event usageFileEvent) []usageFileEvent {
+// upsertRecentUsageEvent chèn hoặc cập nhật event ở đầu danh sách ngay trên slice
+// hiện có, trả về danh sách đã cắt theo limit và các event bị đẩy ra ngoài để caller
+// gỡ khỏi index. Event mới nhất luôn ở đầu nên phần tử rơi ra luôn là phần tử cuối.
+func upsertRecentUsageEvent(items []usageFileEvent, event usageFileEvent, limit int) ([]usageFileEvent, []usageFileEvent) {
 	event.EventID = strings.TrimSpace(event.EventID)
 	if event.EventID == "" {
-		return items
+		return items, nil
 	}
-	next := make([]usageFileEvent, 0, len(items)+1)
-	next = append(next, event)
-	for _, item := range items {
-		if strings.TrimSpace(item.EventID) == event.EventID {
+	if limit <= 0 {
+		limit = len(items) + 1
+	}
+	for index := range items {
+		if strings.TrimSpace(items[index].EventID) != event.EventID {
 			continue
 		}
-		next = append(next, item)
+		for shift := index; shift > 0; shift-- {
+			items[shift] = items[shift-1]
+		}
+		items[0] = event
+		return items, nil
 	}
-	return next
+	var evicted []usageFileEvent
+	if len(items) < limit {
+		items = append(items, usageFileEvent{})
+	} else if len(items) > 0 {
+		evicted = []usageFileEvent{items[len(items)-1]}
+	}
+	for shift := len(items) - 1; shift > 0; shift-- {
+		items[shift] = items[shift-1]
+	}
+	items[0] = event
+	return items, evicted
 }
 
 func trimRecentUsageEvents(items []usageFileEvent, limit int) []usageFileEvent {

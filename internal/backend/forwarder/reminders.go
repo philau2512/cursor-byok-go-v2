@@ -15,6 +15,8 @@ import (
 )
 
 type DefaultReminderInjector struct {
+	// responseLanguage là seam tới config.Manager; nil = auto (phản chiếu input).
+	responseLanguage responseLanguageConfig
 }
 
 const (
@@ -49,9 +51,23 @@ const promptContextSupersedesNote = "This reminder applies from the turn that co
 // checklist sau 2 lần được nhắc thì dừng, không spam thêm turn nào nữa.
 const maxChecklistStartupReminders = 2
 
-// NewReminderInjector 创建默认 reminder 注入器。
-func NewReminderInjector() *DefaultReminderInjector {
-	return &DefaultReminderInjector{}
+// NewReminderInjector tạo reminder injector mặc định. Nhận tuỳ chọn seam config để đọc
+// ngôn ngữ trả lời đã khoá cứng; gọi không tham số (test, subagent) nghĩa là auto mirror.
+func NewReminderInjector(resolvers ...responseLanguageConfig) *DefaultReminderInjector {
+	var resolver responseLanguageConfig
+	if len(resolvers) > 0 {
+		resolver = resolvers[0]
+	}
+	return &DefaultReminderInjector{responseLanguage: resolver}
+}
+
+// pinnedResponseLanguage trả ngôn ngữ đã khoá cứng (rỗng = auto). Nil-safe vì resolver có thể
+// không phải config.Manager trong test hoặc khi service dựng mà không có seam này.
+func (injector *DefaultReminderInjector) pinnedResponseLanguage() string {
+	if injector == nil || injector.responseLanguage == nil {
+		return ""
+	}
+	return strings.TrimSpace(injector.responseLanguage.ResponseLanguage())
 }
 
 // Inject 根据 mode、最近用户输入和工具上下文生成本轮附加提醒。
@@ -61,6 +77,9 @@ func (injector *DefaultReminderInjector) Inject(mode agentv1.AgentMode, conversa
 	if err != nil {
 		normalizedMode = agentv1.AgentMode_AGENT_MODE_AGENT
 	}
+	// Ngôn ngữ đã khoá cứng (Settings) được tính một lần rồi chuyển xuống reminder trạng thái;
+	// rỗng = auto mirror theo input.
+	pinnedLanguage := injector.pinnedResponseLanguage()
 	if conversation != nil && isChildConversationSubagentTypeName(conversation.SubagentTypeName) {
 		// Subagent vẫn cần language + shell inventory (nó chạy Shell/AwaitShell thật), nhưng
 		// không bị nhắc tạo checklist vì task của nó đã được cha boundaries hoá.
@@ -69,11 +88,11 @@ func (injector *DefaultReminderInjector) Inject(mode agentv1.AgentMode, conversa
 		var child PromptReminders
 		appendGatedConstantReminder(&child, conversation, promptContextSourceSubagentContract, subagentContractText())
 		appendGatedConstantReminder(&child, conversation, promptContextSourceActiveModeContract, activeModeContractText(normalizedMode, true))
-		return appendCurrentTurnAttentionReminders(appendTurnStateReminders(child, conversation, normalizedMode, latestUserText, toolNames), conversation, latestUserText)
+		return appendCurrentTurnAttentionReminders(appendTurnStateReminders(child, conversation, normalizedMode, latestUserText, toolNames, pinnedLanguage), conversation, latestUserText)
 	}
 	if normalizedMode == agentv1.AgentMode_AGENT_MODE_DEBUG {
 		return appendCurrentTurnAttentionReminders(appendTurnStateReminders(
-			debugModePromptReminders(conversation), conversation, normalizedMode, latestUserText, toolNames,
+			debugModePromptReminders(conversation), conversation, normalizedMode, latestUserText, toolNames, pinnedLanguage,
 		), conversation, latestUserText)
 	}
 	reminders = append(reminders, "When the user explicitly invokes an installed workflow skill or command such as /ak:plan, first read and follow that workflow's contract. Treat its explicit invocation as authorization for the minimal workspace artifacts it requires. Do not substitute CreatePlan or an ad-hoc document for required workflow artifacts; CreatePlan is only an optional UI mirror unless that workflow or the user requires it.")
@@ -118,7 +137,7 @@ func (injector *DefaultReminderInjector) Inject(mode agentv1.AgentMode, conversa
 	// Reminder trạng thái per-turn đi qua helper chung để cả nhánh subagent lẫn debug cũng
 	// nhận được: debug là mode chạy shell nền nhiều nhất mà lại return sớm nên trước đây
 	// không có shell inventory.
-	result = appendTurnStateReminders(result, conversation, normalizedMode, latestUserText, toolNames)
+	result = appendTurnStateReminders(result, conversation, normalizedMode, latestUserText, toolNames, pinnedLanguage)
 	if normalizedMode == agentv1.AgentMode_AGENT_MODE_PLAN {
 		if reminder := strings.TrimSpace(promptassets.MustReadPlanSystemReminder()); reminder != "" {
 			// 690 token text hằng số: bản cũ nối mỗi turn, tức turn 30 mang theo 30 bản.
@@ -266,7 +285,7 @@ func currentModeContractText(mode agentv1.AgentMode, childSubagent bool) string 
 // appendTurnStateReminders gom các reminder trạng thái phải có ở mọi mode tác vụ. Tách thành
 // helper riêng vì Inject có ba nhánh return sớm (subagent, debug, plan) và trước đây hai nhánh
 // đầu bỏ sót toàn bộ reminder trạng thái.
-func appendTurnStateReminders(result PromptReminders, conversation *ConversationFile, mode agentv1.AgentMode, latestUserText string, toolNames []string) PromptReminders {
+func appendTurnStateReminders(result PromptReminders, conversation *ConversationFile, mode agentv1.AgentMode, latestUserText string, toolNames []string, pinnedLanguage string) PromptReminders {
 	childSubagent := conversation != nil && isChildConversationSubagentTypeName(conversation.SubagentTypeName)
 	if !childSubagent {
 		switch normalizeMode(mode) {
@@ -278,7 +297,7 @@ func appendTurnStateReminders(result PromptReminders, conversation *Conversation
 			}
 		}
 	}
-	if language := responseLanguageReminderText(conversation, latestUserText); language != nil {
+	if language := responseLanguageReminderText(conversation, latestUserText, pinnedLanguage); language != nil {
 		result.PromptContexts = append(result.PromptContexts, *language)
 	}
 	if shellState := shellStateReminderText(conversation, toolNames); shellState != nil {
@@ -470,13 +489,21 @@ func countedListLines(text string) int {
 	return count
 }
 
-// responseLanguageReminderText nhắc model trả lời đúng ngôn ngữ của request, bám theo
-// <user_input> như traeIDE làm. Có gate theo hash: ngôn ngữ đổi thì phát bản mới.
+// responseLanguageReminderText sinh chỉ dẫn ngôn ngữ cho model, qua kênh gate theo hash.
 //
-// Bản cũ không bị xoá khỏi history khi phát bản mới, nên câu dẫn phải tự scoped
-// ("from this turn onward") và nói rõ bản nào thắng; nếu không, model đọc hai chỉ dẫn
-// trái nhau cùng lúc.
-func responseLanguageReminderText(conversation *ConversationFile, latestUserText string) *PromptContextMessage {
+// Hai chế độ:
+//   - Khoá cứng (pinnedLanguage != ""): phát câu "Always respond in <Lang> regardless of the
+//     language of the user's request". Bỏ hẳn đoán input, nên chat tiếng Anh vẫn trả lời
+//     tiếng Việt. Đây là đường người dùng chọn trong Settings.
+//   - Auto (pinnedLanguage == ""): phản chiếu ngôn ngữ của request như hành vi cũ.
+//
+// Bản cũ không bị xoá khỏi history khi phát bản mới, nên câu dẫn phải tự scoped và nói rõ
+// bản nào thắng (promptContextSupersedesNote); nếu không model đọc hai chỉ dẫn trái nhau.
+func responseLanguageReminderText(conversation *ConversationFile, latestUserText string, pinnedLanguage string) *PromptContextMessage {
+	if pinned := strings.TrimSpace(pinnedLanguage); pinned != "" {
+		return newGatedPromptContext(conversation, promptContextSourceResponseLanguage,
+			"Always respond in "+pinned+", regardless of the language of the user's request. This applies to the final answer, plan text and todo item content, and it overrides any earlier language-matching reminder in this conversation. Code, identifiers, commands and file paths stay in their original form. "+promptContextSupersedesNote)
+	}
 	language := detectRequestLanguage(latestUserText)
 	if language == "" {
 		return nil

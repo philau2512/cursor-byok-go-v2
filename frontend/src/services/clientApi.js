@@ -27,8 +27,15 @@ import { Call } from "@wailsio/runtime";
 
 const API_LOG_PREFIX = "[clientApi]";
 const PROXY_SERVICE_NAME = "cursor/internal/bridge.ProxyService";
+// Ở bản build production chỉ log tên lệnh: console.log giữ tham chiếu tới toàn bộ
+// payload/result (ngăn GC) và DevTools mở sẽ serialize mỗi lần gọi IPC.
+const API_VERBOSE_LOG = Boolean(import.meta.env?.DEV);
 
 function logSuccess(name, payload, result) {
+  if (!API_VERBOSE_LOG) {
+    console.log(`${API_LOG_PREFIX} ${name} ok`);
+    return;
+  }
   console.log(`${API_LOG_PREFIX} ${name} response`, {
     payload,
     result,

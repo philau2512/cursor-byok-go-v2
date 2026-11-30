@@ -473,7 +473,10 @@ func (broker *StreamBroker) Publish(requestID string, event StreamEvent) error {
 		return nil
 	}
 	stream.Backlog = append(stream.Backlog, event)
-	if len(stream.Subscribers) == 0 && len(stream.Backlog) > broker.backlogLimit {
+	if len(stream.Subscribers) == 0 && len(stream.Backlog) > 2*broker.backlogLimit {
+		// Cắt theo lô: chỉ shift khi backlog vượt 2 lần giới hạn rồi mới rút về
+		// backlogLimit. Trước đây cắt mỗi lần publish nên mỗi chunk phải memmove cả
+		// cửa sổ ~1024 event (đo 57KB/chunk, ~467MB cho response 8192 chunk).
 		overflow := len(stream.Backlog) - broker.backlogLimit
 		copy(stream.Backlog, stream.Backlog[overflow:])
 		stream.Backlog = stream.Backlog[:broker.backlogLimit]
