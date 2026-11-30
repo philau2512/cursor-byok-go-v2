@@ -248,6 +248,9 @@ type PendingExec struct {
 	ModelCallID string
 	// ToolCallID 是与该执行桥关联的工具调用标识。
 	ToolCallID string
+	// ConversationID 标识该执行桥所属会话，用于把 Read wasted-call 缓存按会话隔离，
+	// 避免同仓库的不同会话互相误判 "wasted call"。
+	ConversationID string
 	// ArgsJSON 保存打开该执行桥时的原始参数 JSON，便于恢复 completed ToolCall。
 	ArgsJSON []byte
 	// ReasoningContent 保存触发该工具调用时的 thinking 文本，供 checkpoint/replay 续跑复用。

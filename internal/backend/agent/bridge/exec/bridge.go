@@ -12,6 +12,7 @@ import (
 	_ "image/png"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -74,15 +75,25 @@ type ExecBridge interface {
 }
 
 type readCacheKey struct {
-	path   string
-	offset int32
-	limit  uint32
+	conversationID string
+	path           string
+	offset         int32
+	limit          uint32
 }
 
 type readCacheEntry struct {
 	contentHash [32]byte
 	timestamp   time.Time
 }
+
+const (
+	// readCacheTTL: wasted-call chỉ được suy ra từ một bản đọc còn "tươi". Ngắn hơn
+	// nhiều so với khoảng cách turn mà projector dùng để prune (>=4 turn), nên re-read
+	// sau khi bản cũ bị prune sẽ trả đủ nội dung thay vì báo "wasted call" cụt.
+	readCacheTTL = 2 * time.Minute
+	// readCacheMaxEntries: trần số entry để recentReads không phình vô hạn theo thời gian.
+	readCacheMaxEntries = 512
+)
 
 // Bridge 实现当前 MVP 阶段的执行桥。
 type Bridge struct {
@@ -101,6 +112,18 @@ func NewBridge() *Bridge {
 
 // OpenExec 打开一条执行型工具调用。
 func (bridge *Bridge) OpenExec(openContext OpenExecContext, toolCall runtimecore.ToolInvocation) (*agentv1.AgentServerMessage, runtimecore.PendingExec, error) {
+	serverMessage, pending, err := bridge.openExecForTool(openContext, toolCall)
+	if err != nil {
+		return serverMessage, pending, err
+	}
+	// Gắn conversation để Read wasted-call cache cách ly theo từng hội thoại (xem checkAndRecordRead).
+	if strings.TrimSpace(pending.ConversationID) == "" {
+		pending.ConversationID = strings.TrimSpace(openContext.ConversationID)
+	}
+	return serverMessage, pending, nil
+}
+
+func (bridge *Bridge) openExecForTool(openContext OpenExecContext, toolCall runtimecore.ToolInvocation) (*agentv1.AgentServerMessage, runtimecore.PendingExec, error) {
 	switch strings.TrimSpace(toolCall.ToolName) {
 	case "Read":
 		return bridge.openRead(toolCall)
@@ -177,7 +200,7 @@ func (bridge *Bridge) ApplyExecClientMessage(msg *agentv1.ExecClientMessage, pen
 	switch pending.ExecKind {
 	case "read":
 		readResult := normalizeReadResultForModel(msg.GetReadResult())
-		if isWasted, notice := bridge.checkAndRecordRead(pending.ArgsJSON, readResult); isWasted {
+		if isWasted, notice := bridge.checkAndRecordRead(pending.ConversationID, pending.ArgsJSON, readResult); isWasted {
 			result.ToolResultPayload = notice
 			result.ToolCall = buildReadCompletedToolCallWithNotice(pending.ToolCallID, pending.ArgsJSON, readResult, notice)
 			result.IsTerminal = true
@@ -220,6 +243,9 @@ func (bridge *Bridge) ApplyExecClientMessage(msg *agentv1.ExecClientMessage, pen
 		return result, nil
 	case "diagnostics":
 		result.ToolResultPayload = summarizeDiagnosticsResult(msg.GetDiagnosticsResult())
+		if note := readLintsCoverageNote(pending.ArgsJSON, msg.GetDiagnosticsResult()); note != "" {
+			result.ToolResultPayload = strings.TrimSpace(result.ToolResultPayload) + "\n" + note
+		}
 		result.ToolCall = buildReadLintsCompletedToolCall(pending.ArgsJSON, msg.GetDiagnosticsResult())
 		result.IsTerminal = true
 		return result, nil
@@ -1131,9 +1157,13 @@ func normalizeReadResultForModel(result *agentv1.ReadResult) *agentv1.ReadResult
 	}
 	if output, ok := success.GetOutput().(*agentv1.ReadSuccess_Content); ok {
 		normalized := normalizeReadContentLineEndingsToLF(output.Content)
+		// Chỉ chuẩn hoá line ending về LF. KHÔNG ghi đè TotalLines: \r\n -> \n không
+		// đổi số dòng, và TotalLines là tổng số dòng CẢ FILE do client trả (đúng cả
+		// khi đọc theo offset/limit). Trước đây nó bị thay bằng số dòng của cửa sổ
+		// đọc, và CHỈ với file CRLF/CR, khiến model tưởng đã đọc hết file và hành vi
+		// khác nhau giữa checkout CRLF vs LF.
 		if normalized != output.Content {
 			output.Content = normalized
-			success.TotalLines = countLFReadLines(normalized)
 		}
 	}
 	return cloned
@@ -1145,17 +1175,6 @@ func normalizeReadContentLineEndingsToLF(content string) string {
 	}
 	normalized := strings.ReplaceAll(content, "\r\n", "\n")
 	return strings.ReplaceAll(normalized, "\r", "\n")
-}
-
-func countLFReadLines(content string) int32 {
-	if content == "" {
-		return 0
-	}
-	count := int32(strings.Count(content, "\n"))
-	if !strings.HasSuffix(content, "\n") {
-		count++
-	}
-	return count
 }
 
 // summarizeReadResult 生成 Read 结果摘要。
@@ -1290,12 +1309,80 @@ func summarizeGrepResult(result *agentv1.GrepResult) string {
 	}
 	switch item := result.GetResult().(type) {
 	case *agentv1.GrepResult_Success:
+		// Vẽ lại nội dung khớp/file để fallback mang dữ liệu thật. Nếu chỉ trả
+		// "grep success pattern=... mode=..." thì khi JSON của kết quả vượt trần replay,
+		// projector sẽ dùng chính chuỗi này làm fallback và model nhận payload rỗng.
+		if body := renderGrepSuccessBody(item.Success); body != "" {
+			return body
+		}
 		return fmt.Sprintf("grep success pattern=%s mode=%s", item.Success.GetPattern(), item.Success.GetOutputMode())
 	case *agentv1.GrepResult_Error:
 		return item.Error.GetError()
 	default:
 		return "unknown grep result"
 	}
+}
+
+// renderGrepSuccessBody dựng lại kết quả Grep (đã được truncateGrepResultForReplay cắt
+// theo ngân sách) thành văn bản gọn, giới hạn bởi grepReplayContentBytes, cho cả ba
+// output mode: content / files_with_matches / count.
+func renderGrepSuccessBody(success *agentv1.GrepSuccess) string {
+	if success == nil {
+		return ""
+	}
+	budget := grepReplayContentLimit
+	var b strings.Builder
+	writeLine := func(line string) bool {
+		if budget <= 0 {
+			return false
+		}
+		if len(line) > budget {
+			line = line[:budget]
+		}
+		b.WriteString(line)
+		b.WriteString("\n")
+		budget -= len(line) + 1
+		return budget > 0
+	}
+	renderUnion := func(union *agentv1.GrepUnionResult) bool {
+		if union == nil {
+			return true
+		}
+		if content := union.GetContent(); content != nil {
+			for _, fileMatch := range content.GetMatches() {
+				for _, match := range fileMatch.GetMatches() {
+					if !writeLine(fmt.Sprintf("%s:%d: %s", fileMatch.GetFile(), match.GetLineNumber(), match.GetContent())) {
+						return false
+					}
+				}
+			}
+			return true
+		}
+		if files := union.GetFiles(); files != nil {
+			for _, file := range files.GetFiles() {
+				if !writeLine(file) {
+					return false
+				}
+			}
+			return true
+		}
+		if counts := union.GetCount(); counts != nil {
+			for _, entry := range counts.GetCounts() {
+				if !writeLine(fmt.Sprintf("%s: %d", entry.GetFile(), entry.GetCount())) {
+					return false
+				}
+			}
+			return true
+		}
+		return true
+	}
+	for _, key := range sortedGrepWorkspaceKeys(success.GetWorkspaceResults()) {
+		if !renderUnion(success.GetWorkspaceResults()[key]) {
+			break
+		}
+	}
+	renderUnion(success.GetActiveEditorResult())
+	return strings.TrimRight(b.String(), "\n")
 }
 
 func summarizeGlobContinuationPayload(result *agentv1.GrepResult, argsJSON []byte) string {
@@ -1645,7 +1732,11 @@ func buildReadCompletedToolCallWithNotice(toolCallID string, argsJSON []byte, re
 }
 
 // checkAndRecordRead 检测并在读取完全相同的文件及行数范围且内容未变时，返回 wasted call 提醒以阻断循环。
-func (bridge *Bridge) checkAndRecordRead(argsJSON []byte, result *agentv1.ReadResult) (bool, string) {
+// cache được cách ly theo conversationID, chỉ có hiệu lực trong TTL ngắn, và bị giới
+// hạn số lượng entry: nhờ đó re-read dồn dập (loop) vẫn bị chặn, còn re-read sau khi
+// bản đọc cũ đã bị prune (turn distance >= 4, già hơn nhiều so với TTL) sẽ trả đủ nội
+// dung thay vì "cụt" mãi.
+func (bridge *Bridge) checkAndRecordRead(conversationID string, argsJSON []byte, result *agentv1.ReadResult) (bool, string) {
 	if bridge == nil || result == nil || result.GetSuccess() == nil {
 		return false, ""
 	}
@@ -1672,12 +1763,14 @@ func (bridge *Bridge) checkAndRecordRead(argsJSON []byte, result *agentv1.ReadRe
 	}
 
 	key := readCacheKey{
-		path:   filepath.Clean(path),
-		offset: offsetVal,
-		limit:  limitVal,
+		conversationID: strings.TrimSpace(conversationID),
+		path:           filepath.Clean(path),
+		offset:         offsetVal,
+		limit:          limitVal,
 	}
 
 	hash := sha256.Sum256([]byte(content))
+	now := time.Now()
 
 	bridge.readMu.Lock()
 	defer bridge.readMu.Unlock()
@@ -1687,18 +1780,47 @@ func (bridge *Bridge) checkAndRecordRead(argsJSON []byte, result *agentv1.ReadRe
 	}
 
 	if prev, exists := bridge.recentReads[key]; exists {
-		if prev.contentHash == hash {
+		if prev.contentHash == hash && now.Sub(prev.timestamp) <= readCacheTTL {
 			fileName := filepath.Base(path)
 			notice := fmt.Sprintf("Wasted call — file unchanged since your last Read (%s). Refer to that earlier tool_result instead.", fileName)
+			// Gia hạn timestamp để vòng lặp lặp lại vẫn bị chặn trong cửa sổ TTL.
+			bridge.recentReads[key] = readCacheEntry{contentHash: hash, timestamp: now}
 			return true, notice
 		}
 	}
 
-	bridge.recentReads[key] = readCacheEntry{
-		contentHash: hash,
-		timestamp:   time.Now(),
-	}
+	bridge.recentReads[key] = readCacheEntry{contentHash: hash, timestamp: now}
+	bridge.pruneReadCacheLocked(now)
 	return false, ""
+}
+
+// pruneReadCacheLocked xóa entry quá TTL, rồi (nếu vẫn vượt trần) xóa dần entry cũ nhất.
+// Caller phải đang giữ bridge.readMu.
+func (bridge *Bridge) pruneReadCacheLocked(now time.Time) {
+	if bridge.recentReads == nil {
+		return
+	}
+	for key, entry := range bridge.recentReads {
+		if now.Sub(entry.timestamp) > readCacheTTL {
+			delete(bridge.recentReads, key)
+		}
+	}
+	if len(bridge.recentReads) <= readCacheMaxEntries {
+		return
+	}
+	type timedKey struct {
+		key readCacheKey
+		ts  time.Time
+	}
+	all := make([]timedKey, 0, len(bridge.recentReads))
+	for key, entry := range bridge.recentReads {
+		all = append(all, timedKey{key: key, ts: entry.timestamp})
+	}
+	slices.SortFunc(all, func(a, b timedKey) int { return a.ts.Compare(b.ts) })
+	excess := len(bridge.recentReads) - readCacheMaxEntries
+	for i := 0; i < excess && i < len(all); i++ {
+		delete(bridge.recentReads, all[i].key)
+	}
 }
 
 // InvalidatePathReadCache 废弃指定路径的 Read tool 缓存。
@@ -1749,7 +1871,10 @@ const maxGlobReplayFiles = 200
 const (
 	replayKiB = 1024
 
-	readReplayContentLimit     = 24 * replayKiB
+	// Trần replay Read là 64KB (projectedReadReplayLimit). Bridge phải giữ nội dung
+	// lên tới mức đó; nếu cắt ở 24KB thì projector không bao giờ thấy quá 24KB và
+	// trần 64KB trở nên vô hiệu -> model vẫn "mù" đúng file đang sửa.
+	readReplayContentLimit     = 64 * replayKiB
 	readReplayLineLimit        = 0
 	readReplayBinaryLimit      = 32 * replayKiB
 	shellReplayStreamLimit     = 16 * replayKiB
@@ -1919,13 +2044,14 @@ func buildWriteCompletedToolCall(toolCallID string, argsJSON []byte, result *age
 // buildReadLintsCompletedToolCall 构造 ReadLints 对应的完成态 ToolCall。
 func buildReadLintsCompletedToolCall(argsJSON []byte, result *agentv1.DiagnosticsResult) *agentv1.ToolCall {
 	args, _ := decodeArgsMap(argsJSON)
+	requestedPaths := readStringSliceArg(args, "paths")
 	return &agentv1.ToolCall{
 		Tool: &agentv1.ToolCall_ReadLintsToolCall{
 			ReadLintsToolCall: &agentv1.ReadLintsToolCall{
 				Args: &agentv1.ReadLintsToolArgs{
-					Paths: readStringSliceArg(args, "paths"),
+					Paths: requestedPaths,
 				},
-				Result: convertDiagnosticsResultToReadLintsToolResult(result),
+				Result: convertDiagnosticsResultToReadLintsToolResult(result, requestedPaths),
 			},
 		},
 	}
@@ -2773,8 +2899,11 @@ func truncateGrepResultForReplay(result *agentv1.GrepResult) *agentv1.GrepResult
 		remainingMatches:      grepReplayTotalMatches,
 	}
 	success := cloned.GetSuccess()
-	for _, union := range success.GetWorkspaceResults() {
-		truncateGrepUnionResultForReplay(union, budget)
+	// Duyệt workspace_results theo key đã sort để ngân sách cắt được chi tiêu theo
+	// thứ tự deterministic; nếu không, root nào sống sót sau truncate phụ thuộc thứ tự
+	// map ngẫu nhiên -> cùng response cho ra ToolCall khác nhau, phá prefix-cache.
+	for _, key := range sortedGrepWorkspaceKeys(success.GetWorkspaceResults()) {
+		truncateGrepUnionResultForReplay(success.GetWorkspaceResults()[key], budget)
 	}
 	truncateGrepUnionResultForReplay(success.GetActiveEditorResult(), budget)
 	return cloned
@@ -2912,11 +3041,15 @@ func grepContentBytes(files []*agentv1.GrepFileMatch) int {
 }
 
 // firstGrepFilesResult 取 workspaceResults 中首个 files 结果。
+// workspaceResults 是 map, Go duyệt map theo thứ tự ngẫu nhiên; phải sort key để
+// cùng một client response luôn cho ra cùng một root (deterministic) và giữ ổn định
+// prefix-cache khi replay.
 func firstGrepFilesResult(success *agentv1.GrepSuccess) *agentv1.GrepFilesResult {
 	if success == nil {
 		return nil
 	}
-	for _, item := range success.GetWorkspaceResults() {
+	for _, key := range sortedGrepWorkspaceKeys(success.GetWorkspaceResults()) {
+		item := success.GetWorkspaceResults()[key]
 		if item == nil {
 			continue
 		}
@@ -2930,6 +3063,20 @@ func firstGrepFilesResult(success *agentv1.GrepSuccess) *agentv1.GrepFilesResult
 		}
 	}
 	return nil
+}
+
+// sortedGrepWorkspaceKeys trả về key của workspace_results đã sort, để mọi vòng lặp
+// trên map này deterministic.
+func sortedGrepWorkspaceKeys(results map[string]*agentv1.GrepUnionResult) []string {
+	if len(results) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(results))
+	for key := range results {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	return keys
 }
 
 func buildEmptyGlobResult(argsJSON []byte) *agentv1.GrepResult {
@@ -3022,7 +3169,7 @@ func convertWriteResultToEditResult(result *agentv1.WriteResult) *agentv1.EditRe
 }
 
 // convertDiagnosticsResultToReadLintsToolResult 把 DiagnosticsResult 映射为 ReadLintsToolResult。
-func convertDiagnosticsResultToReadLintsToolResult(result *agentv1.DiagnosticsResult) *agentv1.ReadLintsToolResult {
+func convertDiagnosticsResultToReadLintsToolResult(result *agentv1.DiagnosticsResult, requestedPaths []string) *agentv1.ReadLintsToolResult {
 	if result == nil {
 		return &agentv1.ReadLintsToolResult{
 			Result: &agentv1.ReadLintsToolResult_Error{
@@ -3032,16 +3179,36 @@ func convertDiagnosticsResultToReadLintsToolResult(result *agentv1.DiagnosticsRe
 	}
 	switch item := result.GetResult().(type) {
 	case *agentv1.DiagnosticsResult_Success:
+		scannedPath := strings.TrimSpace(item.Success.GetPath())
 		fileDiagnostics := &agentv1.FileDiagnostics{
-			Path:             item.Success.GetPath(),
+			Path:             scannedPath,
 			Diagnostics:      convertDiagnostics(item.Success.GetDiagnostics()),
 			DiagnosticsCount: item.Success.GetTotalDiagnostics(),
+		}
+		entries := []*agentv1.FileDiagnostics{fileDiagnostics}
+		// DiagnosticsArgs chỉ có MỘT path nên openReadLints chỉ quét paths[0]. Ghi lại
+		// trung thực các path còn lại là "chưa được quét" (severity INFORMATION, không
+		// đếm vào TotalDiagnostics) thay vì im lặng báo thành công cho toàn bộ.
+		for _, requested := range requestedPaths {
+			requested = strings.TrimSpace(requested)
+			if requested == "" || strings.EqualFold(requested, scannedPath) {
+				continue
+			}
+			entries = append(entries, &agentv1.FileDiagnostics{
+				Path: requested,
+				Diagnostics: []*agentv1.DiagnosticItem{{
+					Severity: agentv1.DiagnosticSeverity_DIAGNOSTIC_SEVERITY_INFORMATION,
+					Source:   "ReadLints",
+					Message:  "not checked: ReadLints scans only the first requested path per call",
+				}},
+				DiagnosticsCount: 0,
+			})
 		}
 		return &agentv1.ReadLintsToolResult{
 			Result: &agentv1.ReadLintsToolResult_Success{
 				Success: &agentv1.ReadLintsToolSuccess{
-					FileDiagnostics:  []*agentv1.FileDiagnostics{fileDiagnostics},
-					TotalFiles:       1,
+					FileDiagnostics:  entries,
+					TotalFiles:       int32(len(entries)),
 					TotalDiagnostics: int32(len(fileDiagnostics.GetDiagnostics())),
 				},
 			},
@@ -3065,6 +3232,32 @@ func convertDiagnosticsResultToReadLintsToolResult(result *agentv1.DiagnosticsRe
 			},
 		}
 	}
+}
+
+// readLintsCoverageNote trả về ghi chú những path đã yêu cầu nhưng không được quét
+// (proto chỉ cho phép một path mỗi lần gọi). Trả về "" khi chỉ có <=1 path.
+func readLintsCoverageNote(argsJSON []byte, result *agentv1.DiagnosticsResult) string {
+	args, _ := decodeArgsMap(argsJSON)
+	paths := readStringSliceArg(args, "paths")
+	if len(paths) <= 1 {
+		return ""
+	}
+	scanned := ""
+	if item, ok := result.GetResult().(*agentv1.DiagnosticsResult_Success); ok {
+		scanned = strings.TrimSpace(item.Success.GetPath())
+	}
+	var skipped []string
+	for _, requested := range paths {
+		requested = strings.TrimSpace(requested)
+		if requested == "" || strings.EqualFold(requested, scanned) {
+			continue
+		}
+		skipped = append(skipped, requested)
+	}
+	if len(skipped) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("note: ReadLints checked only %q; not checked (single path per call): %s", scanned, strings.Join(skipped, ", "))
 }
 
 // convertDiagnostics 把 Diagnostic 转成 DiagnosticItem。

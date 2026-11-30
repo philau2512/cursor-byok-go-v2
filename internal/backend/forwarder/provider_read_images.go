@@ -52,11 +52,18 @@ func enrichProviderReadImages(messages []modeladapter.Message, conversation *Con
 		}
 		data, err := blobs.Get(reference.blobID)
 		if err != nil {
-			return nil, fmt.Errorf("load read image blob for tool call %s: %w", message.ToolCallID, err)
+			// Mất blob (xóa cache ngoài, copy hội thoại thiếu .blobs/, AV/backup) chỉ
+			// làm HƯ một ảnh, không được làm fail cả Compile -> mọi lượt sau của hội
+			// thoại này chết vĩnh viễn. Thay bằng placeholder chữ và tiếp tục.
+			message.Content = readImageUnavailablePlaceholder(reference.path)
+			message.ContentParts = nil
+			continue
 		}
 		mimeType := validatedProviderReadImageMIMEType(data)
 		if mimeType == "" {
-			return nil, fmt.Errorf("read image blob for tool call %s is not a supported image", message.ToolCallID)
+			message.Content = readImageUnavailablePlaceholder(reference.path)
+			message.ContentParts = nil
+			continue
 		}
 		summary := "Read image file: " + reference.path
 		message.Content = summary
@@ -73,6 +80,14 @@ func enrichProviderReadImages(messages []modeladapter.Message, conversation *Con
 		}
 	}
 	return cloned, nil
+}
+
+func readImageUnavailablePlaceholder(path string) string {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return "[Read image unavailable: stored blob could not be loaded]"
+	}
+	return fmt.Sprintf("[Read image unavailable for %q: stored blob could not be loaded]", path)
 }
 
 func collectProviderReadImageReferences(conversation *ConversationFile) (map[string]providerReadImageReference, error) {

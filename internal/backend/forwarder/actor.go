@@ -69,6 +69,7 @@ const (
 	streamTimerShellForeground      streamTimerKind = "shell_foreground"
 	streamTimerShellDispatch        streamTimerKind = "shell_dispatch"
 	streamTimerShellTransportClose  streamTimerKind = "shell_transport_close"
+	streamTimerExecDispatch         streamTimerKind = "exec_dispatch"
 	streamTimerCheckpointBlobs      streamTimerKind = "checkpoint_blobs"
 	streamTimerOrphanCancel         streamTimerKind = "orphan_cancel"
 )
@@ -1136,6 +1137,8 @@ func (service *Service) handleTimerEvent(stream *ActiveStream, payload *streamTi
 			return nil
 		}
 		return service.recoverShellWithoutTerminal(stream, current, shellRecoveryReasonTransportClosed)
+	case streamTimerExecDispatch:
+		return service.recoverExecDispatchDeadline(stream, payload.ExecID, payload.MessageID)
 	case streamTimerCheckpointBlobs:
 		return service.handleCheckpointBlobTimeout(stream)
 	case streamTimerOrphanCancel:

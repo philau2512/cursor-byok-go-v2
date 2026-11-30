@@ -20,7 +20,12 @@ const (
 	projectedShellMaxLines         = 250                     // Trần 250 dòng
 	projectedShellHeadLines        = 100                     // Lấy 100 dòng đầu
 	projectedShellTailLines        = 50                      // Lấy 50 dòng cuối
-	projectedGrepReplayLimit       = 32 * projectedReplayKiB // Giữ nguyên 32KB ở lượt chạy hiện tại để đảm bảo AI KHÔNG bị tìm kiếm thiếu
+	// Trần replay Grep đo bằng JSON đã serialize, trong khi bridge ngân sách nội dung
+	// thô ở grepReplayContentLimit=32KB (raw bytes). JSON của một kết quả đầy ngân sách
+	// lớn hơn raw (~40% overhead), nên nếu để cùng 32KB thì mọi kết quả Grep đầy đủ đều
+	// vượt trần và rơi về fallback rỗng -> model nhận payload trống. Nâng lên 48KB để
+	// trần JSON chứa nổi raw 32KB + overhead, đúng ý "AI KHÔNG bị tìm kiếm thiếu".
+	projectedGrepReplayLimit       = 48 * projectedReplayKiB
 	projectedLsReplayLimit         = 10000                   // Cắt tỉa Output Ls/DirectoryList trần 10.000 ký tự
 	projectedEditReplayLimit       = 8 * projectedReplayKiB
 	projectedPatchEditReplayLimit  = 8 * projectedReplayKiB

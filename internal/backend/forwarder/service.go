@@ -2382,6 +2382,7 @@ func (service *Service) handleToolInvocation(stream *ActiveStream, invocation ru
 		stream.mu.Unlock()
 		service.scheduleShellDispatchRecovery(stream.RequestID, pendingExec)
 		service.scheduleShellForegroundRecovery(stream.RequestID, pendingExec)
+		service.scheduleExecDispatchRecovery(stream.RequestID, pendingExec)
 		removePendingExec := func() {
 			stream.mu.Lock()
 			delete(stream.PendingExecs, pendingExec.ExecID)
