@@ -15,10 +15,6 @@ func (service *Service) loadLatestSummaryState(conversationID string) (*latestSu
 	return &latestSummaryState{RuntimeSnapshot: conversation}, true, nil
 }
 
-func (service *Service) loadLatestCarryForwardReplay(_ string) ([][]byte, bool, error) {
-	return nil, false, nil
-}
-
 func (service *Service) loadLatestSummaryPromptTokens(conversationID string) (int64, bool, error) {
 	if service == nil || service.store == nil {
 		return 0, false, nil

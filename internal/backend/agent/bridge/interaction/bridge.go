@@ -23,7 +23,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"cursor/gen/agentv1"
-	"cursor/internal/backend/agent/core"
+	runtimecore "cursor/internal/backend/agent/core"
 	"cursor/internal/netproxy"
 )
 
@@ -396,22 +396,6 @@ func summarizeCreatePlanResult(result *agentv1.CreatePlanResult) string {
 		return item.Error.GetError()
 	default:
 		return "unknown create plan response"
-	}
-}
-
-// summarizeWebSearchResponse 生成 WebSearch 响应摘要。
-func summarizeWebSearchResponse(response *agentv1.WebSearchRequestResponse) string {
-	if response == nil {
-		return "web search response missing"
-	}
-	switch item := response.GetResult().(type) {
-	case *agentv1.WebSearchRequestResponse_Approved_:
-		_ = item
-		return "web search approved"
-	case *agentv1.WebSearchRequestResponse_Rejected_:
-		return item.Rejected.GetReason()
-	default:
-		return "unknown web search response"
 	}
 }
 

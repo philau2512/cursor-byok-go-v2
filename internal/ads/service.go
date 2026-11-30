@@ -364,19 +364,6 @@ func (service *Service) applyReportHeaders(ctx context.Context, request *http.Re
 	}
 }
 
-func (service *Service) currentPackage(ctx context.Context, slotID string) (adPackageFile, bool, error) {
-	_ = ctx
-	inspection := service.inspectSlotPackage(ctx, slotID)
-	switch inspection.state {
-	case packageMissing:
-		return adPackageFile{}, false, nil
-	case packageValid:
-		return inspection.pkg, true, nil
-	default:
-		return adPackageFile{}, false, fmt.Errorf("广告缓存已损坏")
-	}
-}
-
 func (service *Service) inspectSlotPackage(ctx context.Context, slotID string) packageInspection {
 	_ = ctx
 	body, err := os.ReadFile(service.slotPackagePath(slotID))

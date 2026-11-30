@@ -604,19 +604,6 @@ func setScopedEntry(index map[int]map[string]string, module int, key, value stri
 	bucket[key] = value
 }
 
-// compactNearestClass tìm khai báo class gần nhất phía trước offset.
-func compactNearestClass(text string, offset int) string {
-	start := offset - 6000
-	if start < 0 {
-		start = 0
-	}
-	matches := compactClassRe.FindAllStringSubmatch(text[start:offset], -1)
-	if len(matches) == 0 {
-		return ""
-	}
-	return matches[len(matches)-1][1]
-}
-
 // compactParseMessages trích mọi message class kèm spec field thô.
 func compactParseMessages(text string, scopes *compactScopes) []compactMessage {
 	classMatches := compactClassRe.FindAllStringSubmatchIndex(text, -1)

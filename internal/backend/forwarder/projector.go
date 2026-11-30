@@ -562,14 +562,6 @@ func isHistoricalReplayToolResult(conversation *ConversationFile, entry HistoryE
 	return currentTurnSeq > 0 && entry.TurnSeq < currentTurnSeq
 }
 
-func isHistoricalReplayToolResultDistance(conversation *ConversationFile, entry HistoryEntry, threshold int64) bool {
-	if conversation == nil || entry.TurnSeq <= 0 {
-		return false
-	}
-	currentTurnSeq := conversation.NextTurnSeq - 1
-	return currentTurnSeq > 0 && (currentTurnSeq-entry.TurnSeq) >= threshold
-}
-
 // replayPruneScope gom dẫn xuất của history mà quyết định prune cần: tập path thuộc "vòng tác vụ".
 // Đã bỏ khoảng cách theo SỐ tool_result: nó đếm hạng của entry trong tập lịch sử, nên một turn
 // dài tự xoá chính mình ngay khi turn kế bắt đầu — mọi result trừ khoảng 6-8 result cuối bị stub
@@ -898,21 +890,6 @@ func readPathStringsFromObject(decoder *json.Decoder) ([]string, bool) {
 		return values, false
 	}
 	return values, true
-}
-
-// payloadMentionsAny là bộ lọc tiền kiểm rẻ trên byte đã lưu, dùng để bỏ qua protojson.Unmarshal
-// cho những entry chắc chắn không chứa field cần đọc. So khớp một phần tên field (không cần
-// biết camelCase hay snake_case) nên vẫn bắt được cả hai kiểu payload history.
-func payloadMentionsAny(payload []byte, fragments ...string) bool {
-	if len(payload) == 0 {
-		return false
-	}
-	for _, fragment := range fragments {
-		if bytes.Contains(payload, []byte(fragment)) {
-			return true
-		}
-	}
-	return false
 }
 
 // isTaskFilePath báo path có thuộc vòng làm việc của session không (được user attach hoặc bị

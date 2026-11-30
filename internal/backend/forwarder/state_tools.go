@@ -670,42 +670,6 @@ func unsafeTodoReplaceError(missingIDs []string) string {
 	return fmt.Sprintf("%s; missing active todo ids: %s", todoUnsafeReplaceBaseError, strings.Join(missingIDs, ", "))
 }
 
-func filterTodoItems(items []*agentv1.TodoItem, statuses []agentv1.TodoStatus, ids []string) []*agentv1.TodoItem {
-	if len(items) == 0 {
-		return nil
-	}
-	statusFilter := make(map[agentv1.TodoStatus]struct{}, len(statuses))
-	for _, status := range statuses {
-		statusFilter[status] = struct{}{}
-	}
-	idFilter := make(map[string]struct{}, len(ids))
-	for _, id := range ids {
-		trimmed := strings.TrimSpace(id)
-		if trimmed == "" {
-			continue
-		}
-		idFilter[trimmed] = struct{}{}
-	}
-	filtered := make([]*agentv1.TodoItem, 0, len(items))
-	for _, item := range items {
-		if item == nil {
-			continue
-		}
-		if len(statusFilter) > 0 {
-			if _, ok := statusFilter[item.GetStatus()]; !ok {
-				continue
-			}
-		}
-		if len(idFilter) > 0 {
-			if _, ok := idFilter[strings.TrimSpace(item.GetId())]; !ok {
-				continue
-			}
-		}
-		filtered = append(filtered, cloneTodoItem(item))
-	}
-	return filtered
-}
-
 func renderTodoList(items []*agentv1.TodoItem) string {
 	if len(items) == 0 {
 		return ""
@@ -739,17 +703,6 @@ func buildUpdateTodosErrorResult(args *agentv1.UpdateTodosArgs, message string) 
 	}
 }
 
-func buildReadTodosToolCall(args *agentv1.ReadTodosArgs, result *agentv1.ReadTodosResult) *agentv1.ToolCall {
-	return &agentv1.ToolCall{
-		Tool: &agentv1.ToolCall_ReadTodosToolCall{
-			ReadTodosToolCall: &agentv1.ReadTodosToolCall{
-				Args:   args,
-				Result: result,
-			},
-		},
-	}
-}
-
 func summarizeUpdateTodosResult(result *agentv1.UpdateTodosResult) string {
 	if result == nil {
 		return "todo update missing"
@@ -761,20 +714,6 @@ func summarizeUpdateTodosResult(result *agentv1.UpdateTodosResult) string {
 		return strings.TrimSpace(item.Error.GetError())
 	default:
 		return "todo update finished"
-	}
-}
-
-func summarizeReadTodosResult(result *agentv1.ReadTodosResult) string {
-	if result == nil {
-		return "todo read missing"
-	}
-	switch item := result.GetResult().(type) {
-	case *agentv1.ReadTodosResult_Success:
-		return fmt.Sprintf("todo read success count=%d", item.Success.GetTotalCount())
-	case *agentv1.ReadTodosResult_Error:
-		return strings.TrimSpace(item.Error.GetError())
-	default:
-		return "todo read finished"
 	}
 }
 

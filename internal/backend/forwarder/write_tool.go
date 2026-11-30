@@ -417,10 +417,6 @@ func compactWriteHistoryEditResult(path string, result *agentv1.EditResult) *age
 	return compactEditHistoryResult(path, result, projectedEditReplayLimit)
 }
 
-func boundedWriteDiffString(diffString string) string {
-	return truncateProjectedReplayText("Write", diffString, projectedEditReplayLimit)
-}
-
 func resultPath(result *agentv1.EditResult) string {
 	if result == nil {
 		return ""

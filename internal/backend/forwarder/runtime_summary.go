@@ -1,13 +1,11 @@
 package forwarder
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
 
 	"cursor/gen/agentv1"
-	modeladapter "cursor/internal/backend/agent/model"
 )
 
 func newRuntimeConversation(conversationID string, mode agentv1.AgentMode) (*ConversationFile, error) {
@@ -178,126 +176,4 @@ func (service *Service) syncSummarySnapshot(stream *ActiveStream, conversation *
 		return nil
 	}
 	return service.syncConversationRecord(conversation.ConversationID, conversation)
-}
-
-func (service *Service) projectSummaryInputHistoryMessages(conversation *ConversationFile) ([]modeladapter.Message, error) {
-	if service == nil || service.projector == nil || conversation == nil {
-		return nil, nil
-	}
-	inputConversation := cloneConversationFile(conversation)
-	inputConversation.Entries = filterConversationEntriesByKind(conversation.Entries, "user_message", "request_context", "prompt_context")
-	return service.projector.ProjectPromptReplay(inputConversation)
-}
-
-func (service *Service) projectSummaryOutputMessages(conversation *ConversationFile) ([]modeladapter.Message, error) {
-	if service == nil || service.projector == nil || conversation == nil {
-		return nil, nil
-	}
-	outputConversation := cloneConversationFile(conversation)
-	outputConversation.Entries = filterConversationEntriesByKind(conversation.Entries, "assistant_text", "tool_call", "tool_result")
-	return service.projector.ProjectPromptReplay(outputConversation)
-}
-
-func filterConversationEntriesByKind(entries []HistoryEntry, kinds ...string) []HistoryEntry {
-	if len(entries) == 0 || len(kinds) == 0 {
-		return nil
-	}
-	allowed := make(map[string]struct{}, len(kinds))
-	for _, kind := range kinds {
-		if trimmed := strings.TrimSpace(kind); trimmed != "" {
-			allowed[trimmed] = struct{}{}
-		}
-	}
-	filtered := make([]HistoryEntry, 0, len(entries))
-	for _, entry := range entries {
-		if _, ok := allowed[strings.TrimSpace(entry.Kind)]; !ok {
-			continue
-		}
-		filtered = append(filtered, entry)
-	}
-	return filtered
-}
-
-func buildSummaryTurnOutcome(stream *ActiveStream, conversation *ConversationFile, requestID string, modelCallID string) map[string]any {
-	outcome := map[string]any{
-		"status":        "in_progress",
-		"request_id":    strings.TrimSpace(requestID),
-		"run_id":        strings.TrimSpace(requestID),
-		"model_call_id": strings.TrimSpace(modelCallID),
-	}
-	if stream != nil {
-		outcome["model_id"] = strings.TrimSpace(stream.ModelID)
-		outcome["is_prewarm"] = false
-		outcome["turn_seq"] = stream.TurnSeq
-		if !stream.CreatedAt.IsZero() {
-			outcome["started_at"] = stream.CreatedAt.UTC().Format(time.RFC3339Nano)
-		}
-	}
-	if conversation != nil && !conversation.UpdatedAt.IsZero() {
-		outcome["last_event_at"] = conversation.UpdatedAt.UTC().Format(time.RFC3339Nano)
-	}
-	for index := len(conversation.Entries) - 1; index >= 0; index-- {
-		entry := conversation.Entries[index]
-		if strings.TrimSpace(entry.RequestID) != strings.TrimSpace(requestID) || strings.TrimSpace(entry.Kind) != "metadata" {
-			continue
-		}
-		var payload metadataPayload
-		if err := json.Unmarshal(entry.Payload, &payload); err != nil {
-			continue
-		}
-		switch strings.TrimSpace(payload.Type) {
-		case "turn_completed":
-			outcome["status"] = "completed"
-		case "provider_error":
-			outcome["status"] = "provider_error"
-			if errorText := strings.TrimSpace(readStringValue(payload.Value["error"])); errorText != "" {
-				outcome["error"] = errorText
-			}
-		case "failed":
-			outcome["status"] = "failed"
-			if errorText := strings.TrimSpace(readStringValue(payload.Value["error"])); errorText != "" {
-				outcome["error"] = errorText
-			}
-		default:
-			continue
-		}
-		if modelCall := strings.TrimSpace(readStringValue(payload.Value["model_call_id"])); modelCall != "" {
-			outcome["model_call_id"] = modelCall
-		}
-		if !entry.CreatedAt.IsZero() {
-			outcome["last_event_at"] = entry.CreatedAt.UTC().Format(time.RFC3339Nano)
-		}
-		break
-	}
-	return outcome
-}
-
-func buildSummaryAnnotations(conversation *ConversationFile, requestID string) map[string]any {
-	if conversation == nil {
-		return nil
-	}
-	for index := len(conversation.Entries) - 1; index >= 0; index-- {
-		entry := conversation.Entries[index]
-		if strings.TrimSpace(entry.RequestID) != strings.TrimSpace(requestID) || strings.TrimSpace(entry.Kind) != "metadata" {
-			continue
-		}
-		var payload metadataPayload
-		if err := json.Unmarshal(entry.Payload, &payload); err != nil {
-			continue
-		}
-		if strings.TrimSpace(payload.Type) != "thought_annotation" {
-			continue
-		}
-		if strings.TrimSpace(readStringValue(payload.Value["kind"])) != "summary_completed" {
-			continue
-		}
-		thought := strings.TrimSpace(readStringValue(payload.Value["thought"]))
-		if thought == "" {
-			continue
-		}
-		return map[string]any{
-			"summary_completed_thought": thought,
-		}
-	}
-	return nil
 }

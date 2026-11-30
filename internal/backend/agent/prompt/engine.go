@@ -17,8 +17,6 @@ import (
 	promptassets "cursor/prompt"
 )
 
-const todoSectionReminderMessage = "<system_reminder>\nYou are currently under the todo section, be sure to track tasks and do not forget to update.\n</system_reminder>"
-
 type cachedBaselineToolsEntry struct {
 	tools           []json.RawMessage
 	toolNames       []string

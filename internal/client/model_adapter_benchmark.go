@@ -744,69 +744,6 @@ func buildErroredModelAdapterTestResult(adapterID string, requestHash string, er
 	}
 }
 
-func buildModelAdapterHTTPStatusError(prefix string, resp *http.Response) error {
-	if resp == nil {
-		return fmt.Errorf("%s response is nil", strings.TrimSpace(prefix))
-	}
-	limitedBody, err := io.ReadAll(io.LimitReader(resp.Body, modelAdapterTestMaxErrorBodyBytes))
-	if err != nil {
-		if retrySummary := modeladapter.ProviderRetryAttemptSummary(resp); retrySummary != "" {
-			return fmt.Errorf("%s status=%d %s body_read_error=%v", strings.TrimSpace(prefix), resp.StatusCode, retrySummary, err)
-		}
-		return fmt.Errorf("%s status=%d body_read_error=%v", strings.TrimSpace(prefix), resp.StatusCode, err)
-	}
-	retrySummary := modeladapter.ProviderRetryAttemptSummary(resp)
-	bodyText := strings.TrimSpace(string(limitedBody))
-	if bodyText == "" {
-		if retrySummary != "" {
-			return fmt.Errorf("%s status=%d %s", strings.TrimSpace(prefix), resp.StatusCode, retrySummary)
-		}
-		return fmt.Errorf("%s status=%d", strings.TrimSpace(prefix), resp.StatusCode)
-	}
-	if retrySummary != "" {
-		return fmt.Errorf("%s status=%d %s body=%s", strings.TrimSpace(prefix), resp.StatusCode, retrySummary, bodyText)
-	}
-	return fmt.Errorf("%s status=%d body=%s", strings.TrimSpace(prefix), resp.StatusCode, bodyText)
-}
-
-func buildModelAdapterProviderBodyError(prefix string, body []byte) error {
-	var payload map[string]any
-	if err := json.Unmarshal(body, &payload); err != nil {
-		return nil
-	}
-	errorValue, ok := payload["error"]
-	if !ok || errorValue == nil {
-		return nil
-	}
-	message := ""
-	details := make([]string, 0, 2)
-	switch value := errorValue.(type) {
-	case string:
-		message = strings.TrimSpace(value)
-	case map[string]any:
-		message = strings.TrimSpace(fmt.Sprint(value["message"]))
-		if errorType := strings.TrimSpace(fmt.Sprint(value["type"])); errorType != "" && errorType != "<nil>" {
-			details = append(details, "type="+errorType)
-		}
-		if code := strings.TrimSpace(fmt.Sprint(value["code"])); code != "" && code != "<nil>" {
-			details = append(details, "code="+code)
-		}
-	default:
-		message = strings.TrimSpace(fmt.Sprint(value))
-	}
-	if message == "" || message == "<nil>" {
-		message = "provider returned error response"
-	}
-	summary := strings.TrimSpace(prefix)
-	if summary == "" {
-		summary = "model adapter"
-	}
-	if len(details) > 0 {
-		return fmt.Errorf("%s provider error %s: %s", summary, strings.Join(details, " "), message)
-	}
-	return fmt.Errorf("%s provider error: %s", summary, message)
-}
-
 func modelAdapterTestErrorMessage(err error) string {
 	if err == nil {
 		return ""
@@ -1035,14 +972,4 @@ func normalizeModelAdapterTestInt(value int) int {
 		return 0
 	}
 	return value
-}
-
-func firstNonEmptyTrimmed(values ...string) string {
-	for _, value := range values {
-		trimmed := strings.TrimSpace(value)
-		if trimmed != "" {
-			return trimmed
-		}
-	}
-	return ""
 }

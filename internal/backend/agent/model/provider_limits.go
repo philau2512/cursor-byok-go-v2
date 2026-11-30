@@ -9,10 +9,3 @@ func maxAnthropicTokens(req StreamRequest) int {
 	}
 	return 65536
 }
-
-func maxThinkingBudget(req StreamRequest) int {
-	if req.ThinkingBudgetTokens > 0 {
-		return req.ThinkingBudgetTokens
-	}
-	return anthropicThinkingBudget(maxAnthropicTokens(req))
-}

@@ -11,13 +11,6 @@ import (
 	"cursor/gen/agentv1"
 )
 
-func normalizeRequestContextForStorage(requestContext *agentv1.RequestContext) *agentv1.RequestContext {
-	if requestContext == nil {
-		return nil
-	}
-	return normalizeRequestContextForStorageMode(requestContext, true)
-}
-
 func normalizeRequestContextForStorageMode(requestContext *agentv1.RequestContext, includeStatic bool) *agentv1.RequestContext {
 	if requestContext == nil {
 		return nil

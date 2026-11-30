@@ -342,10 +342,6 @@ func readBoolValue(value any) bool {
 	}
 }
 
-func readTimeValue(value any) time.Time {
-	return parseRFC3339Time(readStringValue(value))
-}
-
 func firstNonZeroTime(values ...time.Time) time.Time {
 	for _, value := range values {
 		if !value.IsZero() {

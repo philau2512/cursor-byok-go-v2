@@ -2,7 +2,6 @@ package forwarder
 
 import (
 	"fmt"
-	"strings"
 	"time"
 
 	runtimecore "cursor/internal/backend/agent/core"
@@ -28,22 +27,6 @@ func checkpointConversationInitialized(stream *ActiveStream) bool {
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
 	return stream.CheckpointConversation != nil
-}
-
-func (service *Service) appendCheckpointEntries(stream *ActiveStream, entries []HistoryEntry) error {
-	if len(entries) == 0 {
-		return nil
-	}
-	if stream == nil {
-		return fmt.Errorf("active stream is required")
-	}
-	stream.mu.Lock()
-	defer stream.mu.Unlock()
-	if stream.CheckpointConversation == nil {
-		return fmt.Errorf("checkpoint conversation is not initialized")
-	}
-	appendEntriesInPlace(stream.CheckpointConversation, entries)
-	return nil
 }
 
 func (service *Service) snapshotCheckpointConversation(stream *ActiveStream) (*ConversationFile, []runtimecore.PendingExec, []runtimecore.PendingInteraction, error) {
@@ -123,15 +106,6 @@ func resetEntrySequences(entries []HistoryEntry) []HistoryEntry {
 		reset = append(reset, next)
 	}
 	return reset
-}
-
-func firstWorkspacePath(paths []string) string {
-	for _, path := range paths {
-		if strings.TrimSpace(path) != "" {
-			return strings.TrimSpace(path)
-		}
-	}
-	return ""
 }
 
 // updateConversationMetaAndCheckpoint áp dụng một bản vá metadata lên snapshot in-memory

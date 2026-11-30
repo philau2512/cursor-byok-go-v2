@@ -666,10 +666,6 @@ func compactPatchEditHistoryEditResult(path string, result *agentv1.EditResult) 
 	return compactEditHistoryResult(path, result, projectedPatchEditReplayLimit)
 }
 
-func boundedPatchEditDiffString(diffString string) string {
-	return truncateProjectedReplayText(patchEditToolName, diffString, projectedPatchEditReplayLimit)
-}
-
 func (args patchEditArgs) MarshalJSON() ([]byte, error) {
 	payload := map[string]any{
 		"path":       strings.TrimSpace(args.Path),

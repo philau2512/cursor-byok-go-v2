@@ -220,7 +220,6 @@ type ActiveStream struct {
 	MCPToolDefinitionPaths      map[string]string
 	WorkspacePaths              []string
 	TerminalsFolder             string
-	RequestFileContents         map[string]string
 	RecentCompletedExecs        map[uint32]time.Time
 	BackgroundShells            map[string]*BackgroundShellState
 	BackgroundShellsByMessageID map[uint32]string

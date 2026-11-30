@@ -685,21 +685,6 @@ func buildShellOutputNotificationConfig(input *shellOutputNotificationArgs) *age
 	}
 }
 
-// isPythonCommand determines if a shell command invokes Python based on binary name,
-// runner name, or execution of any .py file.
-func isPythonCommand(lower string) bool {
-	if strings.Contains(lower, "python") || strings.Contains(lower, "pytest") || strings.Contains(lower, "uv run") {
-		return true
-	}
-	for field := range strings.FieldsSeq(lower) {
-		clean := strings.Trim(field, `"'`)
-		if strings.HasSuffix(clean, ".py") {
-			return true
-		}
-	}
-	return false
-}
-
 // enrichCommandForStreaming injects environment variables to disable stdout buffering
 // for runtimes like Python and Node on PowerShell when needed.
 func enrichCommandForStreaming(cmd string) string {
@@ -3079,30 +3064,6 @@ func sortedGrepWorkspaceKeys(results map[string]*agentv1.GrepUnionResult) []stri
 	return keys
 }
 
-func buildEmptyGlobResult(argsJSON []byte) *agentv1.GrepResult {
-	args, _ := decodeArgsMap(argsJSON)
-	path := readGlobTargetDirectoryArg(args)
-	pattern := readGlobPatternArg(args)
-	filesResult := &agentv1.GrepFilesResult{}
-	success := &agentv1.GrepSuccess{
-		Pattern:    pattern,
-		Path:       path,
-		OutputMode: "files_with_matches",
-		WorkspaceResults: map[string]*agentv1.GrepUnionResult{
-			path: {
-				Result: &agentv1.GrepUnionResult_Files{
-					Files: filesResult,
-				},
-			},
-		},
-	}
-	return &agentv1.GrepResult{
-		Result: &agentv1.GrepResult_Success{
-			Success: success,
-		},
-	}
-}
-
 // convertWriteResultToEditResult 把 WriteResult 映射为 EditResult。
 func convertWriteResultToEditResult(result *agentv1.WriteResult) *agentv1.EditResult {
 	if result == nil {
@@ -3545,11 +3506,6 @@ func readStringArg(args map[string]any, keys ...string) string {
 // readBoolArg 从参数映射中按多个候选键读取布尔值。
 func readBoolArg(args map[string]any, keys ...string) bool {
 	return runtimecore.ReadBoolArg(args, keys...)
-}
-
-// hasArgKey 判断参数映射中是否存在任一候选键。
-func hasArgKey(args map[string]any, keys ...string) bool {
-	return runtimecore.HasArgKey(args, keys...)
 }
 
 // readStringSliceArg 读取字符串数组参数。

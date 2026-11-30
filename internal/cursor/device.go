@@ -3,7 +3,6 @@ package cursor
 import (
 	"errors"
 	"fmt"
-	"runtime"
 	"strings"
 
 	"github.com/denisbrodbeck/machineid"
@@ -27,23 +26,4 @@ func GetDeviceID() (string, error) {
 		return "", errors.New("获取设备码失败: 设备码为空")
 	}
 	return deviceID, nil
-}
-
-// defaultDeviceMeta 用于处理与 defaultDeviceMeta 相关的逻辑。
-func defaultDeviceMeta() string {
-	return fmt.Sprintf("%s / %s", displayOSName(runtime.GOOS), runtime.GOARCH)
-}
-
-// displayOSName 用于处理与 displayOSName 相关的逻辑。
-func displayOSName(goos string) string {
-	switch strings.ToLower(strings.TrimSpace(goos)) {
-	case "darwin":
-		return "macOS"
-	case "windows":
-		return "Windows"
-	case "linux":
-		return "Linux"
-	default:
-		return goos
-	}
 }

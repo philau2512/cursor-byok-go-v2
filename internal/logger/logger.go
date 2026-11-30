@@ -27,7 +27,6 @@ const (
 
 var (
 	initOnce    sync.Once
-	logFile     *os.File
 	logFilePath string
 )
 
@@ -109,7 +108,6 @@ func buildFileHandler() (slog.Handler, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	logFile = writer.file
 	return tint.NewHandler(writer, &tint.Options{
 		Level:      slog.LevelInfo,
 		TimeFormat: time.RFC3339,
@@ -185,7 +183,6 @@ func (writer *lineWindowFileWriter) openLocked() error {
 		return err
 	}
 	writer.file = file
-	logFile = file
 	return nil
 }
 

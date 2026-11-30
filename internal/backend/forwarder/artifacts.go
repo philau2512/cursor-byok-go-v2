@@ -272,10 +272,6 @@ func sanitizeArtifactName(value string) string {
 	return normalized
 }
 
-func artifactConversationDir(historyRoot string, conversationID string) string {
-	return filepath.Join(strings.TrimSpace(historyRoot), sanitizeArtifactName(conversationID))
-}
-
 func openUniqueArtifactTempFile(path string) (*os.File, string, error) {
 	dir := filepath.Dir(path)
 	base := filepath.Base(path)

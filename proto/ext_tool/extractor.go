@@ -1973,10 +1973,6 @@ func getNestedPath(shortName string) []string {
 	return strings.Split(shortName, ".")
 }
 
-func resolveFieldType(f Field, resolver *TypeResolver, contextPos int, contextModuleStart int) string {
-	return resolveFieldTypeWithPkg(f, resolver, "", "", "", contextPos, contextModuleStart)
-}
-
 // resolveFieldTypeWithPkg resolves field type with package awareness
 // parentPath is like "ConversationMessage" or "ConversationMessage.ToolResult"
 // currentPkg is the package of the current message being written (e.g., "agent.v1")

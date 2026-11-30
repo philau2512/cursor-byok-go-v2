@@ -499,39 +499,6 @@ func shouldMergeTodoUpdate(args *agentv1.UpdateTodosArgs, mergeSet bool, existin
 	return false
 }
 
-func (service *Service) handleReadTodosToolInvocation(stream *ActiveStream, invocation runtimecore.ToolInvocation) error {
-	args, err := decodeReadTodosArgsJSON(invocation.ArgsJSON)
-	if err != nil {
-		return service.completeImmediateToolResult(stream, invocation, summarizeReadTodosResult(&agentv1.ReadTodosResult{
-			Result: &agentv1.ReadTodosResult_Error{
-				Error: &agentv1.ReadTodosError{Error: err.Error()},
-			},
-		}), buildReadTodosToolCall(&agentv1.ReadTodosArgs{}, &agentv1.ReadTodosResult{
-			Result: &agentv1.ReadTodosResult_Error{
-				Error: &agentv1.ReadTodosError{Error: err.Error()},
-			},
-		}))
-	}
-	conversation, _, _, err := service.snapshotCheckpointConversation(stream)
-	if err != nil {
-		return err
-	}
-	structuredState, err := projectConversationStructuredState(conversation)
-	if err != nil {
-		return err
-	}
-	filtered := filterTodoItems(structuredState.Todos, args.GetStatusFilter(), args.GetIdFilter())
-	result := &agentv1.ReadTodosResult{
-		Result: &agentv1.ReadTodosResult_Success{
-			Success: &agentv1.ReadTodosSuccess{
-				Todos:      filtered,
-				TotalCount: int32(len(filtered)),
-			},
-		},
-	}
-	return service.completeImmediateToolResult(stream, invocation, summarizeReadTodosResult(result), buildReadTodosToolCall(args, result))
-}
-
 func (service *Service) completeImmediateToolResult(stream *ActiveStream, invocation runtimecore.ToolInvocation, resultText string, toolCall *agentv1.ToolCall) error {
 	if err := service.appendToolResult(stream, invocation.CallID, strings.TrimSpace(invocation.ToolName), invocation.ArgsJSON, resultText, invocation.ReasoningContent, toolCall); err != nil {
 		return err

@@ -1778,15 +1778,3 @@ func isJSONWhitespace(character byte) bool {
 		return false
 	}
 }
-
-// anthropicThinkingBudget 计算当前 Anthropic thinking 预算。
-func anthropicThinkingBudget(maxTokens int) int {
-	if maxTokens <= 0 {
-		return 2048
-	}
-	budget := maxTokens / 2
-	if budget < 1024 {
-		budget = 1024
-	}
-	return budget
-}

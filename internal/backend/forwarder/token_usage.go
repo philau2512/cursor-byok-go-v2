@@ -9,6 +9,7 @@ import (
 	"cursor/gen/agentv1"
 	modeladapter "cursor/internal/backend/agent/model"
 	promptengine "cursor/internal/backend/agent/prompt"
+
 	"google.golang.org/protobuf/proto"
 )
 
@@ -35,10 +36,6 @@ func (snapshot turnUsageSnapshot) hasAny() bool {
 		snapshot.OutputTokens > 0 ||
 		snapshot.CacheReadTokens > 0 ||
 		snapshot.CacheWriteTokens > 0
-}
-
-func (snapshot turnUsageSnapshot) cacheUsageComplete() bool {
-	return snapshot.CacheReadPresent && snapshot.CacheWritePresent
 }
 
 func (snapshot turnUsageSnapshot) promptTokensTotal() int64 {
