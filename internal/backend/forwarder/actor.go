@@ -478,6 +478,49 @@ type providerReasoningPayload struct {
 	Summary         json.RawMessage
 }
 
+// Các hàm dưới đây quản lý buffer gom chunk của provider pass hiện hành.
+// Quy ước: caller phải đang giữ stream.mu, giống đúng như khi truy cập field trực tiếp.
+
+// appendProviderTextChunk nối một chunk text vào buffer; append []byte chỉ copy khi
+// cần tăng capacity nên tổng chi phí là O(n) thay vì O(n^2).
+func (stream *ActiveStream) appendProviderTextChunk(text string) {
+	if text == "" {
+		return
+	}
+	stream.providerTextBuffer = append(stream.providerTextBuffer, text...)
+}
+
+// appendProviderReasoningChunk nối một chunk reasoning vào buffer.
+func (stream *ActiveStream) appendProviderReasoningChunk(text string) {
+	if text == "" {
+		return
+	}
+	stream.providerReasoningBuffer = append(stream.providerReasoningBuffer, text...)
+}
+
+// providerAccumulatedText vật chất hóa buffer text thành string (một bản copy).
+func (stream *ActiveStream) providerAccumulatedText() string {
+	if len(stream.providerTextBuffer) == 0 {
+		return ""
+	}
+	return string(stream.providerTextBuffer)
+}
+
+// providerAccumulatedReasoning vật chất hóa buffer reasoning thành string.
+func (stream *ActiveStream) providerAccumulatedReasoning() string {
+	if len(stream.providerReasoningBuffer) == 0 {
+		return ""
+	}
+	return string(stream.providerReasoningBuffer)
+}
+
+// resetProviderAccumulatedOutput giải phóng hai buffer sau khi đã vật chất hóa.
+// Giữ lại capacity để pass tiếp theo trong cùng request tái sử dụng.
+func (stream *ActiveStream) resetProviderAccumulatedOutput() {
+	stream.providerTextBuffer = stream.providerTextBuffer[:0]
+	stream.providerReasoningBuffer = stream.providerReasoningBuffer[:0]
+}
+
 // takeProviderOutputForTool transfers a provider pass's pending text and reasoning
 // to exactly one history entry. A provider may emit several tool invocations in one
 // pass, but its reasoning is a shared prefix rather than per-tool content.
@@ -488,16 +531,15 @@ func takeProviderOutputForTool(stream *ActiveStream) (string, providerReasoningP
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
 	output := providerReasoningPayload{
-		Content:         stream.ProviderAccumulatedReasoning,
+		Content:         stream.providerAccumulatedReasoning(),
 		Signature:       stream.ProviderAccumulatedReasoningSignature,
 		SignatureSource: stream.ProviderAccumulatedReasoningSignatureSource,
 		ItemID:          stream.ProviderAccumulatedReasoningItemID,
 		Status:          stream.ProviderAccumulatedReasoningStatus,
 		Summary:         append(json.RawMessage(nil), stream.ProviderAccumulatedReasoningSummary...),
 	}
-	text := stream.ProviderAccumulatedText
-	stream.ProviderAccumulatedText = ""
-	stream.ProviderAccumulatedReasoning = ""
+	text := stream.providerAccumulatedText()
+	stream.resetProviderAccumulatedOutput()
 	stream.ProviderAccumulatedReasoningSignature = ""
 	stream.ProviderAccumulatedReasoningSignatureSource = ""
 	stream.ProviderAccumulatedReasoningItemID = ""
@@ -526,13 +568,13 @@ func (service *Service) applyProviderModelEvent(stream *ActiveStream, event mode
 	switch event.Kind {
 	case modeladapter.ModelEventKindTextDelta:
 		stream.mu.Lock()
-		stream.ProviderAccumulatedText += event.Text
+		stream.appendProviderTextChunk(event.Text)
 		stream.UpdatedAt = time.Now().UTC()
 		stream.mu.Unlock()
 		return service.broker.Publish(requestID, StreamEvent{Message: buildTextDeltaMessage(event.Text)})
 	case modeladapter.ModelEventKindThinkingDelta:
 		stream.mu.Lock()
-		stream.ProviderAccumulatedReasoning += event.Text
+		stream.appendProviderReasoningChunk(event.Text)
 		stream.UpdatedAt = time.Now().UTC()
 		stream.mu.Unlock()
 		return service.broker.Publish(requestID, StreamEvent{Message: buildThinkingDeltaMessage(event.Text, event.ThinkingStyle)})
@@ -547,7 +589,7 @@ func (service *Service) applyProviderModelEvent(stream *ActiveStream, event mode
 			stream.ProviderAccumulatedReasoningItemID = strings.TrimSpace(event.ProviderItemID)
 			stream.ProviderAccumulatedReasoningStatus = strings.TrimSpace(event.ProviderStatus)
 			stream.ProviderAccumulatedReasoningSummary = append([]byte(nil), event.ProviderSummary...)
-			shouldEmitSyntheticThinking = strings.TrimSpace(stream.ProviderAccumulatedReasoning) == "" &&
+			shouldEmitSyntheticThinking = strings.TrimSpace(stream.providerAccumulatedReasoning()) == "" &&
 				strings.TrimSpace(event.ThinkingSignatureSource) == modeladapter.ReasoningSignatureSourceOpenAIResponses
 			if shouldEmitSyntheticThinking {
 				if stream.ProviderSyntheticThinkingStartedAt.IsZero() {
@@ -768,8 +810,8 @@ func (service *Service) handleProviderDoneEvent(stream *ActiveStream, payload *s
 	conversationID := stream.ConversationID
 	turnSeq := stream.TurnSeq
 	modelCallID := stream.CurrentModelCallID
-	accumulatedText := stream.ProviderAccumulatedText
-	accumulatedReasoning := stream.ProviderAccumulatedReasoning
+	accumulatedText := stream.providerAccumulatedText()
+	accumulatedReasoning := stream.providerAccumulatedReasoning()
 	accumulatedReasoningSignature := stream.ProviderAccumulatedReasoningSignature
 	accumulatedReasoningSignatureSource := stream.ProviderAccumulatedReasoningSignatureSource
 	accumulatedReasoningItemID := stream.ProviderAccumulatedReasoningItemID
@@ -783,8 +825,7 @@ func (service *Service) handleProviderDoneEvent(stream *ActiveStream, payload *s
 	stream.ProviderActive = false
 	stream.ProviderCancel = nil
 	stream.PendingProviderAction = providerActionNone
-	stream.ProviderAccumulatedText = ""
-	stream.ProviderAccumulatedReasoning = ""
+	stream.resetProviderAccumulatedOutput()
 	stream.ProviderAccumulatedReasoningSignature = ""
 	stream.ProviderAccumulatedReasoningSignatureSource = ""
 	stream.ProviderAccumulatedReasoningItemID = ""

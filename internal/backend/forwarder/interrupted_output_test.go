@@ -50,8 +50,8 @@ func TestCancelPersistsInterruptedProviderOutputIdempotently(t *testing.T) {
 
 	stream.mu.Lock()
 	stream.CurrentModelCallID = "model-call-1"
-	stream.ProviderAccumulatedText = "partial answer"
-	stream.ProviderAccumulatedReasoning = "partial reasoning"
+	stream.providerTextBuffer = []byte("partial answer")
+	stream.providerReasoningBuffer = []byte("partial reasoning")
 	stream.mu.Unlock()
 
 	cancel := InboundIntent{
@@ -63,7 +63,7 @@ func TestCancelPersistsInterruptedProviderOutputIdempotently(t *testing.T) {
 		t.Fatalf("first handleCancelIntent() error = %v", err)
 	}
 	stream.mu.Lock()
-	stream.ProviderAccumulatedText = "late duplicate fragment"
+	stream.providerTextBuffer = []byte("late duplicate fragment")
 	stream.mu.Unlock()
 	if err := service.handleCancelIntent(cancel); err != nil {
 		t.Fatalf("duplicate handleCancelIntent() error = %v", err)
@@ -139,7 +139,7 @@ func TestGenericProviderFailurePersistsAccumulatedOutput(t *testing.T) {
 	stream.mu.Lock()
 	stream.CurrentModelCallID = "model-call-1"
 	stream.ProviderActive = true
-	stream.ProviderAccumulatedText = "partial answer before transport failure"
+	stream.providerTextBuffer = []byte("partial answer before transport failure")
 	stream.Status = StreamStatusStreaming
 	stream.Phase = TurnPhaseProviderRunning
 	stream.mu.Unlock()

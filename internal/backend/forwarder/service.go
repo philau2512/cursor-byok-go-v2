@@ -1113,8 +1113,7 @@ func (service *Service) handleRunIntent(intent InboundIntent) error {
 	stream.TimerTokens = make(map[string]uint64)
 	stream.CurrentProviderToken++
 	stream.CurrentCompactionToken++
-	stream.ProviderAccumulatedText = ""
-	stream.ProviderAccumulatedReasoning = ""
+	stream.resetProviderAccumulatedOutput()
 	stream.ProviderAccumulatedReasoningSignature = ""
 	stream.ProviderAccumulatedReasoningSignatureSource = ""
 	stream.ProviderAccumulatedReasoningItemID = ""
@@ -1272,8 +1271,8 @@ func (service *Service) persistInterruptedProviderOutput(stream *ActiveStream) (
 	requestID := strings.TrimSpace(stream.RequestID)
 	modelCallID := strings.TrimSpace(stream.CurrentModelCallID)
 	providerPass := stream.ProviderPassCount
-	text := stream.ProviderAccumulatedText
-	reasoning := stream.ProviderAccumulatedReasoning
+	text := stream.providerAccumulatedText()
+	reasoning := stream.providerAccumulatedReasoning()
 	reasoningSignature := stream.ProviderAccumulatedReasoningSignature
 	reasoningSignatureSource := stream.ProviderAccumulatedReasoningSignatureSource
 	reasoningItemID := stream.ProviderAccumulatedReasoningItemID
@@ -1806,8 +1805,7 @@ func (service *Service) driveProvider(stream *ActiveStream) error {
 	stream.CurrentModelCallID = uuid.NewString()
 	stream.CurrentProviderToken++
 	currentToken := stream.CurrentProviderToken
-	stream.ProviderAccumulatedText = ""
-	stream.ProviderAccumulatedReasoning = ""
+	stream.resetProviderAccumulatedOutput()
 	stream.ProviderAccumulatedReasoningSignature = ""
 	stream.ProviderAccumulatedReasoningSignatureSource = ""
 	stream.ProviderAccumulatedReasoningItemID = ""

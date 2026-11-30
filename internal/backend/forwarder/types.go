@@ -174,17 +174,21 @@ type ActiveStream struct {
 	ProviderPassCount   int
 	ToolInvocationCount int
 	// MemorySaveCount đếm SaveMemory trong một run để rate-limit (P5).
-	MemorySaveCount                             int
-	ActorMailbox                                chan streamCommandEnvelope
-	ActorDone                                   chan struct{}
-	Phase                                       TurnPhase
-	PendingProviderAction                       providerAction
-	PendingProviderCompletion                   *pendingTurnCompletion
-	CurrentProviderToken                        uint64
-	CurrentCompactionToken                      uint64
-	TimerTokens                                 map[string]uint64
-	ProviderAccumulatedText                     string
-	ProviderAccumulatedReasoning                string
+	MemorySaveCount           int
+	ActorMailbox              chan streamCommandEnvelope
+	ActorDone                 chan struct{}
+	Phase                     TurnPhase
+	PendingProviderAction     providerAction
+	PendingProviderCompletion *pendingTurnCompletion
+	CurrentProviderToken      uint64
+	CurrentCompactionToken    uint64
+	TimerTokens               map[string]uint64
+	// providerTextBuffer và providerReasoningBuffer gom chunk bằng append []byte.
+	// Trước đây dùng `string +=` nên mỗi chunk copy toàn bộ nội dung đã tích lũy:
+	// chi phí O(n^2) theo độ dài response (đo 2.9µs/chunk ở 2.5KB -> 67.5µs/chunk
+	// ở 320KB). Chuỗi chỉ được vật chất hóa một lần khi flush.
+	providerTextBuffer                          []byte
+	providerReasoningBuffer                     []byte
 	ProviderAccumulatedReasoningSignature       string
 	ProviderAccumulatedReasoningSignatureSource string
 	ProviderAccumulatedReasoningItemID          string
