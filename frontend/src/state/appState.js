@@ -551,6 +551,7 @@ function normalizeConfig(source) {
     },
     lastAgentModelHash: asString(raw.lastAgentModelHash),
     responseLanguage: asString(raw.configResponseLanguage) || asString(raw.responseLanguage),
+    autoStart: asBoolean(raw.configAutoStart) || asBoolean(raw.autoStart),
   };
 }
 
@@ -570,6 +571,7 @@ function buildConfigPayload(source = appState) {
     homeMetrics: normalized.homeMetrics,
     lastAgentModelHash: normalized.lastAgentModelHash,
     responseLanguage: normalized.responseLanguage,
+    autoStart: normalized.autoStart,
   };
 }
 
@@ -583,6 +585,7 @@ function applyConfigToState(config, { modelAdaptersOnly = false } = {}) {
   appState.configBackendListenAddr = normalized.backendListenAddr;
   appState.configProxyListenAddr = normalized.proxyListenAddr;
   appState.configResponseLanguage = normalized.responseLanguage;
+  appState.configAutoStart = normalized.autoStart;
   appState.includeCacheWriteInHitRate = normalized.homeMetrics.includeCacheWriteInHitRate;
   return normalized;
 }
@@ -810,6 +813,7 @@ export const appState = reactive({
   configBackendListenAddr: cachedConfig.backendListenAddr,
   configProxyListenAddr: cachedConfig.proxyListenAddr,
   configResponseLanguage: cachedConfig.responseLanguage,
+  configAutoStart: cachedConfig.autoStart,
   includeCacheWriteInHitRate: cachedConfig.homeMetrics.includeCacheWriteInHitRate,
 
   serviceRunning: asBoolean(cachedState.serviceRunning),
@@ -1102,6 +1106,7 @@ export async function persistUserConfig() {
     ...currentConfig,
     modelAdapters: normalizeModelAdapters(appState.modelAdapters),
     responseLanguage: appState.configResponseLanguage,
+    autoStart: appState.configAutoStart,
     homeMetrics: {
       ...currentConfig.homeMetrics,
       includeCacheWriteInHitRate: appState.includeCacheWriteInHitRate,

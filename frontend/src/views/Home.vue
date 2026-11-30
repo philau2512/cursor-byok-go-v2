@@ -2,6 +2,7 @@
 import Button from "@/components/ui/Button.vue";
 import Card from "@/components/ui/Card.vue";
 import Select from "@/components/ui/Select.vue";
+import Switch from "@/components/ui/Switch.vue";
 import HomeMetricsCard from "@/components/HomeMetricsCard.vue";
 import CursorAccountCard from "@/components/CursorAccountCard.vue";
 import { useMessage } from "@/composables/useMessage";
@@ -40,6 +41,34 @@ async function handleResponseLanguageChange(value) {
     return;
   }
   message("回复语言已保存，下一轮对话生效");
+}
+
+// Autostart chỉ khả dụng trên Windows (đăng ký khoá Run HKCU). Nền tảng khác ẩn toggle vì
+// phía Go là no-op, hiện ra rồi bấm cũng không có tác dụng.
+const isWindowsPlatform = computed(() => {
+  const platform = String(navigator?.userAgentData?.platform || navigator?.platform || navigator?.userAgent || "");
+  return /win/i.test(platform);
+});
+const autoStartBusy = ref(false);
+
+async function handleAutoStartChange(value) {
+  if (autoStartBusy.value) {
+    return;
+  }
+  autoStartBusy.value = true;
+  const previous = appState.configAutoStart;
+  appState.configAutoStart = value;
+  try {
+    const result = await persistUserConfig();
+    if (!result.ok) {
+      appState.configAutoStart = previous;
+      message(`保存失败：${result.error}`);
+      return;
+    }
+    message(value ? "已开启开机自启" : "已关闭开机自启");
+  } finally {
+    autoStartBusy.value = false;
+  }
 }
 
 const adRuntime = ref(null);
@@ -211,6 +240,16 @@ onBeforeUnmount(() => {
           />
         </div>
       </div>
+    </Card>
+
+    <Card v-if="isWindowsPlatform">
+      <Switch
+        label="开机自动启动"
+        description="登录 Windows 后自动在后台启动助手（最小化到托盘，不抢占焦点）"
+        :enabled="appState.configAutoStart"
+        :busy="autoStartBusy"
+        @change="handleAutoStartChange"
+      />
     </Card>
 
     <Card class="">

@@ -24,7 +24,7 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 996,
+          "line": 1000,
           "column": 14
         }
       ]
@@ -226,7 +226,7 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 973,
+          "line": 977,
           "column": 47
         }
       ]
@@ -325,12 +325,12 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 596,
+          "line": 599,
           "column": 32
         },
         {
           "file": "src/state/appState.js",
-          "line": 1121,
+          "line": 1126,
           "column": 21
         }
       ]
@@ -347,12 +347,12 @@
         },
         {
           "file": "src/views/Home.vue",
-          "line": 138,
+          "line": 167,
           "column": 21
         },
         {
           "file": "src/views/Home.vue",
-          "line": 146,
+          "line": 175,
           "column": 21
         }
       ]
@@ -376,7 +376,7 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 964,
+          "line": 968,
           "column": 12
         }
       ]
@@ -457,7 +457,7 @@
         },
         {
           "file": "src/state/appState.js",
-          "line": 1038,
+          "line": 1042,
           "column": 12
         }
       ]
@@ -599,7 +599,7 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 1030,
+          "line": 1034,
           "column": 14
         }
       ]
@@ -662,7 +662,7 @@
       "refs": [
         {
           "file": "src/views/Home.vue",
-          "line": 203,
+          "line": 232,
           "column": 47
         }
       ]
@@ -754,7 +754,7 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 994,
+          "line": 998,
           "column": 5
         }
       ]
@@ -790,7 +790,7 @@
       "refs": [
         {
           "file": "src/views/Home.vue",
-          "line": 42,
+          "line": 43,
           "column": 11
         }
       ]
@@ -1028,7 +1028,7 @@
       "refs": [
         {
           "file": "src/views/Home.vue",
-          "line": 32,
+          "line": 33,
           "column": 12
         }
       ]
@@ -1110,12 +1110,12 @@
       "refs": [
         {
           "file": "src/views/Home.vue",
-          "line": 202,
+          "line": 231,
           "column": 56
         },
         {
           "file": "src/views/Home.vue",
-          "line": 209,
+          "line": 238,
           "column": 13
         }
       ]
@@ -1175,12 +1175,12 @@
       "refs": [
         {
           "file": "src/views/Home.vue",
-          "line": 121,
+          "line": 150,
           "column": 21
         },
         {
           "file": "src/views/Home.vue",
-          "line": 131,
+          "line": 160,
           "column": 19
         }
       ]
@@ -1274,7 +1274,7 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 962,
+          "line": 966,
           "column": 14
         }
       ]
@@ -1393,12 +1393,12 @@
         },
         {
           "file": "src/views/Home.vue",
-          "line": 104,
+          "line": 133,
           "column": 34
         },
         {
           "file": "src/views/Home.vue",
-          "line": 104,
+          "line": 133,
           "column": 52
         },
         {
@@ -1480,7 +1480,7 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 1231,
+          "line": 1236,
           "column": 14
         }
       ]
@@ -1594,6 +1594,18 @@
         }
       ]
     },
+    "7b87d3118c680d8c": {
+      "source": "登录 Windows 后自动在后台启动助手（最小化到托盘，不抢占焦点）",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/views/Home.vue",
+          "line": 248,
+          "column": 9
+        }
+      ]
+    },
     "7cd744da6bc8c0f1": {
       "source": "导入 cursor-byok 配置",
       "kind": "text",
@@ -1625,7 +1637,7 @@
       "refs": [
         {
           "file": "src/views/Home.vue",
-          "line": 111,
+          "line": 140,
           "column": 21
         }
       ]
@@ -1642,8 +1654,20 @@
         },
         {
           "file": "src/state/appState.js",
-          "line": 1015,
+          "line": 1019,
           "column": 16
+        }
+      ]
+    },
+    "7fe7588ae29f408d": {
+      "source": "已开启开机自启",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/views/Home.vue",
+          "line": 68,
+          "column": 21
         }
       ]
     },
@@ -1702,7 +1726,7 @@
       "refs": [
         {
           "file": "src/views/Home.vue",
-          "line": 128,
+          "line": 157,
           "column": 13
         }
       ]
@@ -1755,7 +1779,7 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 959,
+          "line": 963,
           "column": 14
         }
       ]
@@ -1830,7 +1854,7 @@
         },
         {
           "file": "src/views/Home.vue",
-          "line": 224,
+          "line": 263,
           "column": 68
         }
       ]
@@ -2003,12 +2027,12 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 1336,
+          "line": 1341,
           "column": 32
         },
         {
           "file": "src/state/appState.js",
-          "line": 1357,
+          "line": 1362,
           "column": 32
         }
       ]
@@ -2068,7 +2092,7 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 1036,
+          "line": 1040,
           "column": 14
         }
       ]
@@ -2104,7 +2128,7 @@
       "refs": [
         {
           "file": "src/views/Home.vue",
-          "line": 31,
+          "line": 32,
           "column": 12
         }
       ]
@@ -2140,13 +2164,25 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 982,
+          "line": 986,
           "column": 12
         },
         {
           "file": "src/state/appState.js",
-          "line": 1025,
+          "line": 1029,
           "column": 87
+        }
+      ]
+    },
+    "a24733fb3923e31f": {
+      "source": "已关闭开机自启",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/views/Home.vue",
+          "line": 68,
+          "column": 33
         }
       ]
     },
@@ -2174,7 +2210,7 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 1281,
+          "line": 1286,
           "column": 14
         },
         {
@@ -2310,7 +2346,7 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 1011,
+          "line": 1015,
           "column": 16
         }
       ]
@@ -2322,7 +2358,7 @@
       "refs": [
         {
           "file": "src/views/Home.vue",
-          "line": 220,
+          "line": 259,
           "column": 47
         }
       ]
@@ -2435,6 +2471,18 @@
           "file": "src/components/HomeMetricsCard.vue",
           "line": 176,
           "column": 5
+        }
+      ]
+    },
+    "b5d24c3203ff8895": {
+      "source": "开机自动启动",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/views/Home.vue",
+          "line": 247,
+          "column": 9
         }
       ]
     },
@@ -2601,8 +2649,13 @@
       "refs": [
         {
           "file": "src/views/Home.vue",
-          "line": 39,
+          "line": 40,
           "column": 13
+        },
+        {
+          "file": "src/views/Home.vue",
+          "line": 65,
+          "column": 15
         }
       ]
     },
@@ -2683,7 +2736,7 @@
       "refs": [
         {
           "file": "src/views/Home.vue",
-          "line": 223,
+          "line": 262,
           "column": 63
         }
       ]
@@ -2731,17 +2784,17 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 1252,
+          "line": 1257,
           "column": 28
         },
         {
           "file": "src/state/appState.js",
-          "line": 1254,
+          "line": 1259,
           "column": 38
         },
         {
           "file": "src/state/appState.js",
-          "line": 1289,
+          "line": 1294,
           "column": 93
         }
       ]
@@ -2765,7 +2818,7 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 971,
+          "line": 975,
           "column": 51
         }
       ]
@@ -2830,7 +2883,7 @@
       "refs": [
         {
           "file": "src/views/Home.vue",
-          "line": 30,
+          "line": 31,
           "column": 12
         }
       ]
@@ -2902,7 +2955,7 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 1200,
+          "line": 1205,
           "column": 14
         },
         {
@@ -3052,7 +3105,7 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 993,
+          "line": 997,
           "column": 5
         }
       ]
@@ -3105,7 +3158,7 @@
         },
         {
           "file": "src/state/appState.js",
-          "line": 1118,
+          "line": 1123,
           "column": 21
         }
       ]
@@ -3134,7 +3187,7 @@
         },
         {
           "file": "src/views/Home.vue",
-          "line": 219,
+          "line": 258,
           "column": 56
         }
       ]
@@ -3266,7 +3319,7 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 1013,
+          "line": 1017,
           "column": 16
         }
       ]
@@ -3355,7 +3408,7 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 973,
+          "line": 977,
           "column": 38
         }
       ]
@@ -3492,7 +3545,7 @@
         },
         {
           "file": "src/state/appState.js",
-          "line": 1032,
+          "line": 1036,
           "column": 12
         }
       ]
@@ -3504,7 +3557,7 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 971,
+          "line": 975,
           "column": 40
         }
       ]

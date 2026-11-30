@@ -136,6 +136,27 @@ func TestNormalizeConfigResponseLanguage(t *testing.T) {
 	}
 }
 
+// TestNormalizeConfigPreservesAutoStart bảo đảm ý-định autostart được giữ nguyên qua normalize
+// (SaveUserConfig dựa vào nó để quyết định ghi/xoá registry).
+func TestNormalizeConfigPreservesAutoStart(t *testing.T) {
+	on := DefaultConfig()
+	on.AutoStart = true
+	normalized, err := NormalizeConfig(on)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !normalized.AutoStart {
+		t.Fatal("AutoStart=true must survive normalize")
+	}
+	off, err := NormalizeConfig(DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if off.AutoStart {
+		t.Fatal("AutoStart must default to false")
+	}
+}
+
 func TestNormalizeConfigMemoryDefaults(t *testing.T) {
 	disabled := false
 	input := DefaultConfig()

@@ -85,3 +85,24 @@ func TestWindowsAdditionalBrowserArgs(t *testing.T) {
 		})
 	}
 }
+
+// TestAutostartRequested chốt nhận diện cờ --autostart: có thì app mở ẩn xuống tray, không thì
+// hiện window bình thường. Đây là điều kiện để boot không cướp focus của người dùng.
+func TestAutostartRequested(t *testing.T) {
+	cases := []struct {
+		args []string
+		want bool
+	}{
+		{args: []string{"cursor-byok.exe"}, want: false},
+		{args: []string{"cursor-byok.exe", "--autostart"}, want: true},
+		{args: []string{"cursor-byok.exe", "/autostart"}, want: true},
+		{args: []string{"cursor-byok.exe", "--AutoStart"}, want: true}, // không phân biệt hoa thường
+		{args: []string{"cursor-byok.exe", "--autostart", "--min"}, want: true},
+		{args: []string{}, want: false},
+	}
+	for _, c := range cases {
+		if got := autostartRequested(c.args); got != c.want {
+			t.Fatalf("autostartRequested(%v) = %v, want %v", c.args, got, c.want)
+		}
+	}
+}

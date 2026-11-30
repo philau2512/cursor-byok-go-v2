@@ -75,6 +75,9 @@ type Config struct {
 	// Rỗng hoặc "auto" = hành vi cũ: phản chiếu ngôn ngữ của request người dùng. Khi đã set,
 	// chat tiếng Anh vẫn phải trả lời bằng ngôn ngữ đã chọn, không phụ thuộc prompt đoán.
 	ResponseLanguage string `json:"responseLanguage,omitempty" yaml:"responseLanguage,omitempty"`
+	// AutoStart là Ý-ĐỊNH khởi động cùng Windows. Registry HKCU Run là hiệu ứng thật; mỗi lần
+	// người dùng lật toggle này, SaveUserConfig sẽ ghi/xoá đúng MỘT giá trị tên cố định.
+	AutoStart bool `json:"autoStart,omitempty" yaml:"autoStart,omitempty"`
 }
 
 func DefaultConfig() Config {
@@ -109,6 +112,7 @@ func NormalizeConfig(input Config) (Config, error) {
 	output.MemoryAutoCapture = input.MemoryAutoCapture
 	output.MemoryOverviewMaxBytes = normalizeMemoryOverviewMaxBytes(input.MemoryOverviewMaxBytes)
 	output.ResponseLanguage = normalizeResponseLanguage(input.ResponseLanguage)
+	output.AutoStart = input.AutoStart
 	adapters, err := NormalizeModelAdapterConfigs(input.ModelAdapters)
 	if err != nil {
 		return Config{}, err
