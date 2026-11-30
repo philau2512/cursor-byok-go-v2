@@ -816,11 +816,10 @@ func (service *Service) handleProviderDoneEvent(stream *ActiveStream, payload *s
 	if err := service.flushAssistantText(stream, conversationID, turnSeq, requestID, accumulatedText, accumulatedReasoning, accumulatedReasoningSignature, accumulatedReasoningSignatureSource, accumulatedReasoningItemID, accumulatedReasoningStatus, accumulatedReasoningSummary, !hadToolInvocation); err != nil {
 		return service.failStreamIfNonTerminal(stream, "unknown", err)
 	}
-	if err := service.recordTurnUsageSnapshot(stream, conversationID, turnSeq, requestID, modelCallID, "completed", usage, "", false); err != nil {
+	// Một lần gọi model ghi snapshot provider và token state trong đúng một lượt
+	// metadata; trước đây tách hai lượt đọc-sửa-ghi state.json.
+	if err := service.recordTurnUsageSnapshotWithTokenState(stream, conversationID, turnSeq, requestID, modelCallID, "completed", usage, "", true); err != nil {
 		return service.failStreamIfNonTerminal(stream, "usage_persistence_error", err)
-	}
-	if err := service.updateConversationTokenState(stream, conversationID, usage, modelCallID, true); err != nil {
-		return service.failStreamIfNonTerminal(stream, "unknown", err)
 	}
 	if err := service.syncSummaryCarryForward(conversationID, requestID, modelCallID); err != nil {
 		return service.failStreamIfNonTerminal(stream, "unknown", err)

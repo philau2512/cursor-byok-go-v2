@@ -3,6 +3,7 @@ package forwarder
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -146,5 +147,54 @@ func closeUsageStore(t *testing.T, store *UsageFileStore) {
 	defer cancel()
 	if err := store.Close(ctx); err != nil {
 		t.Fatalf("Close() error = %v", err)
+	}
+}
+
+// TestUsageFileStoreIndexStaysConsistentWhenEventsAreTrimmed chốt rằng index cập nhật
+// tăng dần vẫn khớp danh sách recent events sau khi vượt usageRecentEventLimit, và
+// totals vẫn là lũy kế (không trừ đi event bị đẩy ra).
+func TestUsageFileStoreIndexStaysConsistentWhenEventsAreTrimmed(t *testing.T) {
+	store := NewUsageFileStore(t.TempDir())
+	defer closeUsageStore(t, store)
+
+	total := usageRecentEventLimit + 50
+	for index := 0; index < total; index++ {
+		if err := store.UpsertEvent(testUsageEvent(fmt.Sprintf("request-%d::call-1", index), 3)); err != nil {
+			t.Fatalf("UpsertEvent() error = %v", err)
+		}
+	}
+
+	store.mu.RLock()
+	events := append([]usageFileEvent(nil), store.document.RecentEvents...)
+	eventIndex := make(map[string]usageFileEvent, len(store.eventIndex))
+	for id, event := range store.eventIndex {
+		eventIndex[id] = event
+	}
+	totals := store.document.Totals
+	store.mu.RUnlock()
+
+	if len(events) != usageRecentEventLimit {
+		t.Fatalf("recent events = %d, want %d", len(events), usageRecentEventLimit)
+	}
+	if len(eventIndex) != len(events) {
+		t.Fatalf("event index size = %d, want %d", len(eventIndex), len(events))
+	}
+	for _, event := range events {
+		if _, ok := eventIndex[event.EventID]; !ok {
+			t.Fatalf("event %s missing from index", event.EventID)
+		}
+	}
+	newest := fmt.Sprintf("request-%d::call-1", total-1)
+	if events[0].EventID != newest {
+		t.Fatalf("newest event = %s, want %s", events[0].EventID, newest)
+	}
+	if _, found, err := store.LookupEvent("request-0::call-1"); err != nil || found {
+		t.Fatalf("trimmed event still resolvable: found=%t err=%v", found, err)
+	}
+	if event, found, err := store.LookupEvent(newest); err != nil || !found || event.InputTokens != 3 {
+		t.Fatalf("newest event lookup = (%#v, %t, %v)", event, found, err)
+	}
+	if totals.ProviderCalls != int64(total) {
+		t.Fatalf("provider calls total = %d, want %d (cumulative, trimming must not subtract)", totals.ProviderCalls, total)
 	}
 }

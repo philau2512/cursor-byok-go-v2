@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"cursor/gen/agentv1"
@@ -66,6 +67,10 @@ type ConversationFileStore struct {
 	transcriptVersions map[string]int64
 	lastTranscriptSync map[string]time.Time
 	transcriptSyncWg   sync.WaitGroup
+	// contextWrites và stateWrites đếm số lần ghi thật ra đĩa, dùng cho test chốt
+	// bất biến "ranh giới model call không rewrite toàn bộ transcript".
+	contextWrites atomic.Uint64
+	stateWrites   atomic.Uint64
 }
 
 type conversationContextFile struct {
@@ -137,6 +142,36 @@ func (store *ConversationFileStore) getCachedEntries(conversationID string, expe
 		return nil, false
 	}
 	return append([]HistoryEntry(nil), cached.entries...), true
+}
+
+// contextMatchesDisk báo cho biết context.jsonl trên đĩa đã chứa đúng bản entries
+// sắp ghi hay chưa. Cache entries luôn được nạp từ đĩa hoặc ghi ra đĩa, nên khi
+// version và số entry cùng khớp thì nội dung trên đĩa cũng khớp. Transcript rỗng,
+// file chưa tồn tại hoặc cache đã bị evict đều trả về false để an toàn ghi lại.
+func (store *ConversationFileStore) contextMatchesDisk(conversationID string, contextVersion int64, entryCount int, jsonlExists bool) bool {
+	if store == nil || !jsonlExists || contextVersion <= 0 {
+		return false
+	}
+	store.cacheMu.RLock()
+	defer store.cacheMu.RUnlock()
+	cached, ok := store.entriesCache[conversationID]
+	return ok && cached.contextVersion == contextVersion && len(cached.entries) == entryCount
+}
+
+// ContextWriteCount trả về số lần toàn bộ context.jsonl được ghi ra đĩa.
+func (store *ConversationFileStore) ContextWriteCount() uint64 {
+	if store == nil {
+		return 0
+	}
+	return store.contextWrites.Load()
+}
+
+// StateWriteCount trả về số lần state.json được ghi ra đĩa.
+func (store *ConversationFileStore) StateWriteCount() uint64 {
+	if store == nil {
+		return 0
+	}
+	return store.stateWrites.Load()
 }
 
 // HistoryDir 返回 history 根路径。
@@ -343,6 +378,18 @@ func (store *ConversationFileStore) UpdateConversationMeta(conversationID string
 		return nil, err
 	}
 	return cloneConversationFile(conversation), nil
+}
+
+// SyncConversationMetadata chỉ cập nhật metadata của hội thoại, không chép lại transcript.
+// Khác với CreateConversation (đảm bảo tồn tại và khởi tạo), API này dùng cho hội thoại
+// đã có khi cần ghi lại metadata ở ranh giới provider/turn. writeConversationLocked sẽ
+// bỏ qua toàn bộ context.jsonl khi transcript không đổi, còn writeConversationMetaLocked
+// bỏ qua ghi state.json khi nội dung trùng với bản vừa đọc từ đĩa.
+func (store *ConversationFileStore) SyncConversationMetadata(conversationID string, update func(*ConversationFile) error) (*ConversationFile, error) {
+	if store == nil {
+		return nil, fmt.Errorf("conversation file store is nil")
+	}
+	return store.mutateConversation(conversationID, true, update)
 }
 
 // ReplaceEntries 原子替换 context.json，并同步 state.json 中的 sequence/version 状态。
@@ -579,6 +626,7 @@ func (store *ConversationFileStore) readConversationLocked(conversationID string
 	if err := json.Unmarshal(stateBody, &conversation); err != nil {
 		return nil, fmt.Errorf("decode conversation state %q: %w", conversationID, err)
 	}
+	conversation.stateRaw = stateBody
 	context, err := store.readContextLocked(conversationID, conversation.ContextVersion)
 	if err != nil {
 		return nil, err
@@ -658,10 +706,17 @@ func (store *ConversationFileStore) writeConversationLocked(conversationID strin
 		return fmt.Errorf("conversation is nil")
 	}
 	normalizeLoadedConversation(conversationID, conversation)
-	if err := store.writeContextLocked(conversationID, conversation); err != nil {
-		return err
+	// Transcript chỉ cần ghi lại khi nội dung thực sự đổi. Ranh giới model call chỉ
+	// cập nhật metadata nên nếu ghi lại ở đây sẽ tốn I/O tỉ lệ với kích thước
+	// context.jsonl (đã đo ~72ms mỗi 16MB).
+	jsonlPath := store.contextJSONLPath(conversationID)
+	jsonlExists, _ := fileExists(jsonlPath)
+	if !store.contextMatchesDisk(conversationID, conversation.ContextVersion, len(conversation.Entries), jsonlExists) {
+		if err := store.writeContextLocked(conversationID, conversation); err != nil {
+			return err
+		}
+		store.updateCacheLocked(conversationID, conversation.ContextVersion, conversation.Entries)
 	}
-	store.updateCacheLocked(conversationID, conversation.ContextVersion, conversation.Entries)
 	if err := store.writeConversationMetaLocked(conversationID, conversation); err != nil {
 		return err
 	}
@@ -690,10 +745,30 @@ func (store *ConversationFileStore) writeConversationMetaLocked(conversationID s
 	metadata := cloneConversationMetadata(conversation)
 	metadata.SchemaVersion = conversationSchemaVersion
 	metadata.ContextVersion = contextVersionForEntries(conversation.Entries)
-	return writeJSONFileAtomic(store.statePath(conversationID), metadata)
+	data, err := marshalJSONFilePayload(metadata, true)
+	if err != nil {
+		return err
+	}
+	// Ranh giới model call cập nhật metadata nhiều lần liên tiếp với cùng nội dung.
+	// So với byte vừa đọc của state.json trong chính lượt đọc-sửa-ghi này để bỏ qua
+	// lần ghi trùng, nhờ vậy không lấy file lock và không temp+rename.
+	written := make([]byte, 0, len(data)+1)
+	written = append(written, data...)
+	written = append(written, '\n')
+	if bytes.Equal(written, conversation.stateRaw) {
+		return nil
+	}
+	store.stateWrites.Add(1)
+	if err := writeJSONFileAtomicBytes(store.statePath(conversationID), data); err != nil {
+		return err
+	}
+	// Từ lúc này nội dung trên đĩa chính là `written`.
+	conversation.stateRaw = written
+	return nil
 }
 
 func (store *ConversationFileStore) writeContextLocked(conversationID string, conversation *ConversationFile) error {
+	store.contextWrites.Add(1)
 	jsonlPath := store.contextJSONLPath(conversationID)
 	if err := writeContextJSONLAtomic(jsonlPath, conversation.Entries); err != nil {
 		return err
@@ -1273,18 +1348,33 @@ func writeJSONFileAtomicCompact(path string, payload any) error {
 }
 
 func writeJSONFileAtomicWithIndent(path string, payload any, indent bool) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return fmt.Errorf("create parent directory: %w", err)
+	data, err := marshalJSONFilePayload(payload, indent)
+	if err != nil {
+		return err
 	}
+	return writeJSONFileAtomicBytes(path, data)
+}
+
+// marshalJSONFilePayload serialize payload đúng như cách writeJSONFileAtomicBytes
+// ghi ra đĩa, để fingerprint tính trên cùng một chuỗi byte.
+func marshalJSONFilePayload(payload any, indent bool) ([]byte, error) {
 	data, err := json.Marshal(payload)
 	if err != nil {
-		return fmt.Errorf("marshal json: %w", err)
+		return nil, fmt.Errorf("marshal json: %w", err)
 	}
 	if indent {
 		var pretty bytes.Buffer
 		if err := json.Indent(&pretty, data, "", "  "); err == nil {
 			data = pretty.Bytes()
 		}
+	}
+	return data, nil
+}
+
+// writeJSONFileAtomicBytes ghi payload đã serialize bằng cơ chế temp + rename.
+func writeJSONFileAtomicBytes(path string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("create parent directory: %w", err)
 	}
 	file, tempPath, err := openUniqueArtifactTempFile(path)
 	if err != nil {

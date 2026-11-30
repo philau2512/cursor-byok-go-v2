@@ -54,6 +54,11 @@ type ConversationFile struct {
 	NextTurnSeq            int64                                 `json:"next_turn_seq"`
 	NextEntrySeq           int64                                 `json:"next_entry_seq"`
 	Entries                []HistoryEntry                        `json:"entries,omitempty"`
+	// stateRaw giữ nguyên byte của state.json vừa đọc từ đĩa trong cùng một lượt
+	// đọc-sửa-ghi. writeConversationMetaLocked dùng nó để bỏ qua lần ghi trùng
+	// nội dung, nên không cần thêm bộ đếm fingerprint ngoài và vẫn đúng khi có
+	// tiến trình khác ghi file này. Trường không serialize (json:"-").
+	stateRaw []byte `json:"-"`
 }
 
 type ConversationRequestPrefix struct {
@@ -143,6 +148,12 @@ type manualCompactionDirective struct {
 
 type ActiveStream struct {
 	mu sync.Mutex
+
+	// checkpointWriteMu tuần tự hóa mọi lần ghi checkpoint ra đĩa (nối entry và
+	// cập nhật metadata). stream.mu chỉ được phép giữ khi thao tác in-memory, vì
+	// broker.Publish và ReadFromCursor dùng chính mutex đó; giữ nó qua disk I/O
+	// (nhất là khi chờ conversation.lock) sẽ chặn cả đường relay event của request.
+	checkpointWriteMu sync.Mutex
 
 	RequestID              string
 	ConversationID         string

@@ -2696,7 +2696,8 @@ func (service *Service) closeStreamWithProviderError(
 	if err := service.flushAssistantText(stream, conversationID, turnSeq, requestID, accumulatedText, accumulatedReasoning, accumulatedReasoningSignature, accumulatedReasoningSignatureSource, accumulatedReasoningItemID, accumulatedReasoningStatus, accumulatedReasoningSummary, allowReasoningOnly); err != nil {
 		return fmt.Errorf("flush provider error assistant output: %w", err)
 	}
-	if err := service.recordTurnUsageSnapshot(stream, conversationID, turnSeq, requestID, modelCallID, "provider_error", usage, errorText, false); err != nil {
+	// Snapshot provider và token state ghi một lượt, giống đường provider thành công.
+	if err := service.recordTurnUsageSnapshotWithTokenState(stream, conversationID, turnSeq, requestID, modelCallID, "provider_error", usage, errorText, false); err != nil {
 		return fmt.Errorf("record provider error usage: %w", err)
 	}
 	if _, err := service.appendConversationEntries(stream, conversationID, []HistoryEntry{
@@ -2709,9 +2710,6 @@ func (service *Service) closeStreamWithProviderError(
 	}
 	if err := service.recordTurnFinalizedSnapshot(stream, conversationID, turnSeq, requestID, "provider_error", errorText); err != nil {
 		return fmt.Errorf("record provider error turn finalized: %w", err)
-	}
-	if err := service.updateConversationTokenState(stream, conversationID, usage, modelCallID, false); err != nil {
-		return err
 	}
 	return service.failActiveStream(stream, conversationID, requestID, modelCallID, "provider_error", errorText)
 }
